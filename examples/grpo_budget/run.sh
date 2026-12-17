@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Harder GRPO task: Patterns budget two-step subtraction, correctness reward.
-# Run from gpt-rust-opt/. Env overrides: SFT_STEPS, RL_STEPS, RL_LR, RL_TEMP, RL_KL, TAG
+# Run from anywhere; paths resolve to repo root. Env overrides: SFT_STEPS, RL_STEPS, RL_LR, RL_TEMP, RL_KL, TAG
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 BIN=./target/release/gpt-rust
-D=grpo_budget
+D=examples/grpo_budget
 TAG=${TAG:-nostd}
 python3 $D/gen_data.py
 $BIN train-tokenizer --trainingFile=$D/train.txt --tokenizerPath=$D/tok.json --vocabSize=33  # digits atomic; no BPE merge across => boundary (vocab64 pilot: format_rate=0)

@@ -66,11 +66,6 @@ No collapse, no gaming: format_rate 98.4-100% in all runs, len constant
 stagnation/noise, not reward hacking. KL bounded at lr2e-4.
 
 ## Files
-gen_data.py, train.txt, heldout.txt, tok.json, run.sh (full pipeline,
-defaults = nostd lr2e-4), sft.bin/log, sft_eval.log,
-grpo_{main,nostd,nostd_lr5}.bin/log, pilot_vocab64_*.log/bin,
-rl.patch, main.patch (vs gpt-rust-opt as copied 2026-12-17 ~19:00 CET).
-Merge: apply patches (src/rl.rs, src/main.rs only; model.rs/kernels.rs
-untouched), copy grpo_budget/ (minus *.bin if unwanted). New CLI:
---reward=numeric --rlEvalFile=heldout.txt --rlAdvStd=false.
-run_rl signature changed: extra eval_lines param (empty = old split).
+`gen_data.py` (generates train.txt/heldout.txt), `run.sh` (full pipeline,
+defaults = nostd lr2e-4), this file. Generated data, tokenizer, logs and
+checkpoints are gitignored. CLI: `--reward=numeric --rlEvalFile=... --rlAdvStd=false`.

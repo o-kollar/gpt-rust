@@ -10,7 +10,7 @@ A practical, step-by-step guide to building, running, training, evaluating, and 
 
 1. [What's in This Package](#1-whats-in-this-package)
 2. [Requirements & Build](#2-requirements--build)
-3. [Run the Pretrained Model Right Away](#3-run-the-pretrained-model-right-away)
+3. [Run a Checkpoint](#3-run-a-checkpoint)
 4. [Train Your Own Model (End-to-End)](#4-train-your-own-model-end-to-end)
 5. [Recommended Presets](#5-recommended-presets)
 6. [Quantize, Evaluate & Generate](#6-quantize-evaluate--generate)
@@ -24,21 +24,20 @@ A practical, step-by-step guide to building, running, training, evaluating, and 
 ## 1. What's in This Package
 
 ```text
-gpt-rust-v4/
+gpt-rust/
+├── README.md                        # Overview, quickstart, feature guidance
 ├── USAGE.md                         # This guide
-├── HOWTO.md                         # Architecture overview, ablations & benchmarks
+├── HOWTO.md                         # Architecture, ablations & benchmarks
+├── OPTIMIZATION-RL.md               # Optimization + GRPO notes, honest negatives
 ├── Cargo.toml / Cargo.lock          # Rust dependencies & release config
-├── src/                             # Complete pure-Rust engine (no Python needed)
-│   ├── kernels.rs                   # AVX-512F/VNNI, AVX2+FMA & scalar kernels
-│   ├── tokenizer.rs                 # Fast BPE tokenizer trainer & encoder
-│   ├── model.rs                     # v4 transformer, MoE, Muon, loaders (v1–v4)
-│   ├── quant.rs                     # Standalone Q8_R / Q4_0 inference engine
-│   └── main.rs                      # CLI entry point
-└── models/                          # Best trained Shakespeare checkpoints
-    ├── hero_v4_moe8_gH_q8.bin       # 353 KB — Overall winner (Q8, val_ce=3.1990)
-    ├── hero_v4_moe8_gH_q4.bin       # 204 KB — Smallest (Q4, val_ce=3.2255)
-    ├── hero_v4_moe8_gH.bin          # 3.7 MB — Full FP32 (val_ce=3.2000)
-    └── t_n_s.json                   #  40 KB — 512-token BPE tokenizer for the above
+├── examples/grpo_budget/            # GRPO example: data gen, run script, results
+└── src/                             # Complete pure-Rust engine
+    ├── kernels.rs                   # AVX-512/VNNI, AVX2+FMA & scalar kernels
+    ├── tokenizer.rs                 # BPE tokenizer trainer & encoder
+    ├── model.rs                     # Transformer, Muon/AdamW, checkpoint loaders
+    ├── quant.rs                     # Q8/Q4 quantized inference engine
+    ├── rl.rs                        # GRPO reinforcement learning
+    └── main.rs                      # CLI entry point
 ```
 
 ---
@@ -49,8 +48,8 @@ gpt-rust-v4/
 - **CPU:** x86-64 with AVX-512F/VNNI or AVX2+FMA recommended; any architecture works via the automatic scalar fallback.
 
 ```bash
-unzip gpt-rust-v4.zip
-cd gpt-rust-v4
+git clone https://github.com/o-kollar/gpt-rust.git
+cd gpt-rust
 cargo build --release
 
 # Shortcut variable used throughout this guide
@@ -60,49 +59,30 @@ BIN=./target/release/gpt-rust
 Verify everything builds and passes:
 
 ```bash
-cargo test --release   # Expect: 11 passed; 0 failed
+cargo test --release
 ```
 
 ---
 
-## 3. Run the Pretrained Model Right Away
+## 3. Run a Checkpoint
 
-The included `models/hero_v4_moe8_gH_q8.bin` is the best overall checkpoint (`2L d=64`, MoE `1 shared + 7 sparse top-2`, Canon-A/C, per-head SDPA gate, EmbedNorm, trained with Muon + WSD on 1.1 MB Shakespeare).
+No pretrained checkpoints are bundled in this repository (checkpoints are
+gitignored). Train one in section 4, or use a checkpoint you already have.
+Always pair a checkpoint with the **exact** tokenizer JSON used to train it.
 
 ```bash
-# Creative continuation (recommended)
 $BIN inference \
-  --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin \
-  --tokenizer=models/t_n_s.json \
+  --loadCheckpoint=model.bin \
+  --tokenizer=tok.json \
   --prompt="The king " \
   --numSamples=4 \
   --genLength=64 \
   --temp=0.75 \
   --topP=0.9 \
   --seed=42
-
-# Deterministic greedy decoding
-$BIN inference \
-  --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin \
-  --tokenizer=models/t_n_s.json \
-  --prompt="ROMEO:" \
-  --numSamples=1 \
-  --genLength=64 \
-  --temp=0
-
-# Unconditional samples (no prompt)
-$BIN inference \
-  --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin \
-  --tokenizer=models/t_n_s.json \
-  --numSamples=5 \
-  --genLength=80 \
-  --temp=0.8 \
-  --topP=0.95
 ```
 
-Swap `hero_v4_moe8_gH_q8.bin` for `hero_v4_moe8_gH_q4.bin` (smallest, Q4) or `hero_v4_moe8_gH.bin` (FP32) — the format is auto-detected.
-
-> **Note:** Always pair a checkpoint with the **exact** tokenizer JSON used to train it (`models/t_n_s.json` for the bundled checkpoints).
+FP32, Q8 and Q4 checkpoint formats are auto-detected.
 
 ---
 
@@ -437,9 +417,9 @@ Measured numbers and 1M-context limits: see OPTIMIZATION-RL.md.
 Override automatic CPU detection at any time via `GPT_SIMD`:
 
 ```bash
-GPT_SIMD=avx512 $BIN eval --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin --trainingFile=data.txt --tokenizer=models/t_n_s.json --stream=true
-GPT_SIMD=avx2   $BIN eval --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin --trainingFile=data.txt --tokenizer=models/t_n_s.json --stream=true
-GPT_SIMD=scalar $BIN eval --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin --trainingFile=data.txt --tokenizer=models/t_n_s.json --stream=true
+GPT_SIMD=avx512 $BIN eval --loadCheckpoint=model.bin --trainingFile=data.txt --tokenizer=tok.json --stream=true
+GPT_SIMD=avx2   $BIN eval --loadCheckpoint=model.bin --trainingFile=data.txt --tokenizer=tok.json --stream=true
+GPT_SIMD=scalar $BIN eval --loadCheckpoint=model.bin --trainingFile=data.txt --tokenizer=tok.json --stream=true
 ```
 
 Run the unit tests across all three tiers:

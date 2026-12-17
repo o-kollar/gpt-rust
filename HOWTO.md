@@ -25,19 +25,20 @@ older build). Checkpoints with them off migrate transparently.
 ## Project Layout
 
 ```text
-/home/user/gpt-rust/
-├── Cargo.toml         # release: opt-level=3, lto=true, codegen-units=1, panic="abort"
-├── HOWTO.md           # This guide
+gpt-rust/
+├── README.md            # Overview, quickstart, feature guidance
+├── USAGE.md             # Practical usage guide
+├── HOWTO.md             # This guide: architecture, ablations, benchmarks
+├── OPTIMIZATION-RL.md   # Optimization + GRPO notes
+├── Cargo.toml           # release: opt-level=3, lto=true, codegen-units=1, panic="abort"
+├── examples/grpo_budget/# GRPO example
 └── src/
-    ├── kernels.rs     # 117K — AVX-512F / AVX-512 VNNI / AVX2+FMA / Scalar kernels,
-    │                  #        canon_conv_{fwd,bwd,step},
-    │                  #        attn_gate_{fwd,bwd}, 8-row Q8 VNNI + Q4 AVX2 GEMV
-    ├── tokenizer.rs   #  19K — FxHasher + inverted index + lazy BinaryHeap BPE
-    ├── model.rs       # 143K — v4 transformer, MTP head, Canon, AttnGate,
-    │                  #        DeepSeekMoE, Muon, EMA, v1/v2/v3/v4 loaders & grad checks
-    ├── quant.rs       #  29K — Standalone Q8_R / Q4_0 inference engine (supports v3 & v4;
-    │                  #        skips training-only MTP head; Canon ring buffer KV-cache)
-    └── main.rs        #  52K — CLI (train-tokenizer, train, eval, quantize, inference)
+    ├── kernels.rs       # AVX-512/VNNI, AVX2+FMA & scalar kernels
+    ├── tokenizer.rs     # BPE tokenizer
+    ├── model.rs         # Transformer, MTP, Canon, AttnGate, MoE, Muon, loaders
+    ├── quant.rs         # Q8/Q4 quantized inference
+    ├── rl.rs            # GRPO reinforcement learning
+    └── main.rs          # CLI (train-tokenizer, train, eval, quantize, inference, rl, bench-ctx)
 ```
 
 ---
@@ -45,19 +46,18 @@ older build). Checkpoints with them off migrate transparently.
 ## Build & Verify
 
 ```bash
-cd /home/user/gpt-rust
 
 # Build optimized release binary (0 warnings)
 cargo build --release
 
-# Run all 11 unit tests (incl. v1/v2/v3/v4 finite-diff grad checks + KV-cache parity)
+# Run unit tests (incl. v1/v2/v3/v4 finite-diff grad checks + KV-cache parity)
 # across all 3 SIMD dispatch tiers:
 cargo test --release
 GPT_SIMD=avx2 cargo test --release
 GPT_SIMD=scalar cargo test --release
 ```
 
-All **11/11 tests pass** across `AVX-512F+VNNI`, `AVX2+FMA`, and `Scalar`, with **0 compiler warnings**.
+Tests pass across `AVX-512F+VNNI`, `AVX2+FMA`, and `Scalar`, with **0 compiler warnings**.
 
 ---
 

@@ -78,7 +78,7 @@ What changed:
   implemented + equivalence-tested but measured SLOWER (59 -> ~85 ms/step) than the
   register-blocked GEMM path at r=32..64 (dot version hsum-bound; blocked version
   single-accumulator latency + axpy RMW). Kept opt-in, default off. Honest negative.
-- GRPO harder task merged from grpo_budget/ (see grpo_budget/RESULTS.md):
+- GRPO harder task merged from the GRPO budget example (see [examples/grpo_budget/RESULTS.md](examples/grpo_budget/RESULTS.md)):
   numeric reward (exact LEFT 1.0 + STEP 0.1 + format 0.05), --rlEvalFile held-out,
   --rlAdvStd flag. Budget subtraction SFT exact 10.0% -> best GRPO (nostd, lr2e-4)
   12.5% greedy but sampled reward down: noise, not a reliable win. No collapse/hacking.

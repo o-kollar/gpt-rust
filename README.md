@@ -17,9 +17,27 @@ No ML frameworks. CPU only.
 ```bash
 cargo build --release
 ./target/release/gpt-rust --help
+
+# Train a tokenizer + model on your text (one document per line,
+# or continuous text with --stream=true), then generate
+BIN=./target/release/gpt-rust
+$BIN train-tokenizer --trainingFile=data.txt --tokenizer=tok.json --vocabSize=512
+$BIN train --trainingFile=data.txt --tokenizer=tok.json \
+  --n_embd=96 --n_layer=4 --blockSize=64 --batchSize=32 \
+  --numSteps=6000 --seed=42 --savePath=model.bin
+$BIN inference --loadCheckpoint=model.bin --tokenizer=tok.json \
+  --prompt="The king " --numSamples=4 --genLength=64 --temp=0.75
 ```
 
-See [USAGE.md](USAGE.md) and [HOWTO.md](HOWTO.md) for training, inference, quantization and RL commands.
+No pretrained checkpoints are bundled; checkpoints and generated data are
+gitignored.
+
+## Documentation
+
+- [USAGE.md](USAGE.md) — practical guide: training, presets, quantization, full CLI reference
+- [HOWTO.md](HOWTO.md) — architecture, feature ablations, multi-domain benchmarks
+- [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md) — optimization and GRPO notes, including negative results
+- [examples/grpo_budget](examples/grpo_budget/RESULTS.md) — GRPO example with correctness reward (`run.sh` runs the full pipeline)
 
 Note: `.cargo/config.toml` sets `target-cpu=native` for maximum speed on the build machine; remove it for portable binaries.
 
