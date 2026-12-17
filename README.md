@@ -1,6 +1,6 @@
 # gpt-rust
 
-A GPT transformer engine written from scratch in pure Rust: GQA + MoE + RoPE + BPE, AVX-512/AVX2+FMA runtime dispatch, zero-alloc fused training, KV-cache inference, Q8/Q4 quantization, Muon/AdamW, and GRPO reinforcement learning.
+A GPT transformer engine written from scratch in pure Rust: GQA + dense MLP (MoE opt-in) + RoPE + BPE, AVX-512/AVX2+FMA runtime dispatch, zero-alloc fused training, KV-cache inference, Q8/Q4 quantization, Muon/AdamW, and GRPO reinforcement learning.
 
 No ML frameworks. CPU only.
 
@@ -21,3 +21,23 @@ cargo build --release
 See [USAGE.md](USAGE.md) and [HOWTO.md](HOWTO.md) for training, inference, quantization and RL commands.
 
 Note: `.cargo/config.toml` sets `target-cpu=native` for maximum speed on the build machine; remove it for portable binaries.
+
+## Which features for which use?
+
+Defaults: **dense MLP, embedNorm on, MTP 0.2 (training-only)**. Everything else
+is opt-in, because the evidence genuinely differs by data type:
+
+| Feature | Flag | Prose / general LM (HOWTO) | Structured / tool-calling (ablation) | Recommendation |
+|---|---|---|---|---|
+| Dense MLP | default (`--dense=true`) | — | beats MoE at ~1M (0.372 vs 0.382, faster) | **default** |
+| MoE | `--n_experts=4 --top_k=2` | capacity at larger scale | no benefit at ~1M, half params dense wins | opt-in, larger scale |
+| embedNorm | `--embedNorm=true` | −0.097 val_ce | −0.006 val_ce | **default on** |
+| MTP | `--mtpWeight=0.2` | mixed alone, part of −0.239 combined | −0.004, zero inference cost | **default on** |
+| Canon conv | `--canonConv=4` | **−0.117**, algo recall synergy | +0.004 (hurts) | prose on, structured off |
+| Attention gate | `--attnGate=head` | −0.042 | noise | prose on, structured off |
+| U-Net skip | `--unetSkip=true` | −0.002 | +0.003 (hurts) | prose maybe, structured off |
+| Value/x0 residual | `--valueResidual/--x0Residual` | v3 features | +0.005/+0.008 (hurt) | structured off |
+| Sliding window | `--attnWindow=16` | −0.055, faster long ctx | +0.012 (hurts), breaks recall >window | long-context prose only |
+| Logit cap / qkNorm | `--logitCap/--qkNorm` | stability | noise | as needed |
+
+Full numbers: [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md) and [HOWTO.md](HOWTO.md).

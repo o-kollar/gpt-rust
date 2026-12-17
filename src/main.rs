@@ -54,6 +54,7 @@ struct Config {
     block_size: usize,
     n_experts: usize,
     top_k: usize,
+    dense: bool,
     mlp_mult: f32,
     use_rmsnorm_gamma: bool,
     use_qk_norm: bool,
@@ -130,8 +131,9 @@ impl Config {
             n_kv_head: 2,
             n_layer: 1,
             block_size: 16,
-            n_experts: 4,
-            top_k: 2,
+            n_experts: 1,
+            top_k: 0,
+            dense: false,
             mlp_mult: 4.0,
             use_rmsnorm_gamma: true,
             use_qk_norm: true,
@@ -149,10 +151,10 @@ impl Config {
             canon_k: 0,
             attn_gate: 0,
             use_unet_skip: false,
-            use_embed_norm: false,
+            use_embed_norm: true, // default: helps prose (-0.097) and structured (-0.006)
             attn_window: 0,
             global_every: 0,
-            mtp_weight: 0.0,
+            mtp_weight: 0.2, // default: training-only, zero inference cost
             num_steps: 1000,
             batch_size: 1,
             grad_accum: 1,
@@ -221,6 +223,7 @@ impl Config {
                     "nlayer" | "n_layer" => c.n_layer = val.parse().unwrap_or(c.n_layer),
                     "blocksize" | "block_size" => c.block_size = val.parse().unwrap_or(c.block_size),
                     "nexperts" | "n_experts" => c.n_experts = val.parse().unwrap_or(c.n_experts),
+                    "dense" => c.dense = Self::parse_bool(val, true),
                     "topk" | "top_k" => c.top_k = val.parse().unwrap_or(c.top_k),
                     "mlpmult" | "mlp_mult" => c.mlp_mult = val.parse().unwrap_or(c.mlp_mult),
                     "rmsnormgamma" | "rmsnorm_gamma" => c.use_rmsnorm_gamma = Self::parse_bool(val, c.use_rmsnorm_gamma),
@@ -301,6 +304,12 @@ impl Config {
                     _ => {}
                 }
             }
+        }
+        if c.dense {
+            c.n_experts = 1;
+            c.top_k = 0;
+            c.aux_loss = 0.0;
+            c.z_loss = 0.0;
         }
         c
     }
@@ -1309,11 +1318,11 @@ fn main() {
             println!("  rl                GRPO-lite RL fine-tune from SFT checkpoint (--reward=format|exact|contains|numeric --rlGroup=8 --rlEpochs=2 --rlClip=0.2 --rlKl=0.01 --rlTemp=0.9 --rlEvalFile=heldout.txt)\n");
             println!("Key Options:");
             println!("  Model:      --n_embd=16 --n_head=4 --n_kv_head=2 --n_layer=1 --blockSize=16");
-            println!("  MoE:        --n_experts=4 --top_k=2 --moeGate=softmax|sigmoid --biasGamma=0.005");
+            println!("  Dense (default): --dense=true (1 expert, no router/aux) | MoE opt-in: --n_experts=4 --top_k=2 --moeGate=softmax|sigmoid");
             println!("              --auxLoss=0.01 --zLoss=0.001 --routerGrad=true");
             println!("  Arch v3/v4: --mlpAct=swiglu|relu2 --mlpMult=4.0 --valueResidual=false --x0Residual=false");
-            println!("              --canonConv=0(k=4) --attnGate=none|head|full --unetSkip=false --embedNorm=false");
-            println!("              --attnWindow=0 --globalEvery=0 --mtpWeight=0.0 --logitCap=0.0");
+            println!("              --canonConv=0(k=4) --attnGate=none|head|full --unetSkip=false --embedNorm=true(default)");
+            println!("              --attnWindow=0 --globalEvery=0 --mtpWeight=0.2(default, training-only) --logitCap=0.0");
             println!("              --rmsnormGamma=true --qkNorm=true --tieWeights=true");
             println!("  Optimizer:  --opt=adamw|muon --lr=0.01 --muonLr=0(auto=3x) --muonMom=0.95 --ema=0.0");
             println!("  Training:   --numSteps=1000 --batchSize=1 --gradAccum=1 --lrSchedule=cosine|linear|wsd");

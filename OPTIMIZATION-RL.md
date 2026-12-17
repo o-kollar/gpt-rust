@@ -83,3 +83,39 @@ What changed:
   --rlAdvStd flag. Budget subtraction SFT exact 10.0% -> best GRPO (nostd, lr2e-4)
   12.5% greedy but sampled reward down: noise, not a reliable win. No collapse/hacking.
   Checkpoints kept in ../gpt-rust-grpo-work/grpo_budget/*.bin (not copied, 16MB each).
+
+## Dense vs MoE at ~1M scale (patterns-tools, embd96 L4, 1500 steps, seed 42)
+
+| config | params | active MLP | val_ce@1200 | train tok/s | inf tok/s |
+|---|---|---|---|---|---|
+| MoE E4 top1 inner384 | 1.92M | 2 | 0.3820 | 13,431 | 4,702 |
+| dense inner768 (active-matched) | 1.03M | 2 | 0.3723 | 14,543 | 5,268 |
+| dense inner1536 (total-matched) | 1.92M | 4 | 0.3753 | 8,434 | 2,704 |
+| MoE E2 top1 inner384 | 1.03M | 2 | 0.3783 | 13,089 | 4,836 |
+| dense inner384 | 0.59M | 1 | 0.3797 | 22,803 | 8,326 |
+
+MoE does not help at this scale: active-matched dense wins val loss with half
+the params, faster train+inference. Even 0.59M dense nearly matches MoE4.
+Dense is now the default (n_experts=1, top_k=0); `--dense=true` forces it
+(no router/aux/z loss), MoE remains opt-in via --n_experts/--top_k.
+Old MoE checkpoints still load (config stored in checkpoint).
+AVX-512 SwiGLU fwd/bwd: act kernels 0.686s -> 0.406s per 200 steps,
+training 47.5 -> ~44 ms/step, val identical (0.5199).
+
+## Architecture ablation: structured vs prose (why defaults differ by use)
+
+Structured tool-calling data (patterns-tools, dense embd96 L4 inner768, 1500 steps,
+seed 42, val_ce@1200, baseline 0.3723, noise ±0.002):
+embedNorm -0.0058, MTP(0.2) -0.0038, combined+qkNorm-off 0.3633 (-0.0090);
+canonConv +0.0044, unetSkip +0.0030, valueResidual +0.0049, x0Residual +0.0076,
+slidingWindow +0.0118 (all hurt), attnGate/logitCap/qkNorm/tieWeights noise.
+Replicated embedNorm/MTP on seed 43.
+
+HOWTO prose/drama + algorithmic recall ablation (different data, opposite result):
+canonConv -0.117, embedNorm -0.097, attnGate=head -0.042, slidingWindow -0.055,
+unetSkip -0.002, all-v4 combined -0.239; canon+gate+embedNorm+WSD together
+took algo recall 36% -> 100% (synergy).
+
+Conclusion for both uses: dense default; embedNorm + MTP default on (help both,
+MTP training-only); MoE/canon/unet/gates/residuals/window kept behind flags —
+enable for prose/general LM, leave off for structured/tool-calling.

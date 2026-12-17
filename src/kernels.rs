@@ -280,6 +280,29 @@ unsafe fn fast_exp_avx2(x: std::arch::x86_64::__m256) -> std::arch::x86_64::__m2
     _mm256_andnot_ps(zero_mask, _mm256_mul_ps(p, pow2n))
 }
 
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+#[inline]
+unsafe fn fast_exp_avx512(x: std::arch::x86_64::__m512) -> std::arch::x86_64::__m512 {
+    use std::arch::x86_64::*;
+    let lo = _mm512_set1_ps(-87.3365);
+    let hi = _mm512_set1_ps(88.0);
+    let zero_mask = _mm512_cmp_ps_mask(x, lo, _CMP_LT_OQ);
+    let xc = _mm512_min_ps(_mm512_max_ps(x, lo), hi);
+    let fx = _mm512_roundscale_ps(_mm512_mul_ps(xc, _mm512_set1_ps(1.4426950408889634)), 0);
+    let r = _mm512_fnmadd_ps(fx, _mm512_set1_ps(1.428606765330187045e-6),
+        _mm512_fnmadd_ps(fx, _mm512_set1_ps(0.693145751953125), xc));
+    let r2 = _mm512_mul_ps(r, r);
+    let mut p = _mm512_fmadd_ps(_mm512_set1_ps(0.0083333338), r, _mm512_set1_ps(0.041666668));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.16666667));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5));
+    p = _mm512_fmadd_ps(p, r2, _mm512_add_ps(r, _mm512_set1_ps(1.0)));
+    let n = _mm512_cvtps_epi32(fx);
+    let pow2n = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_add_epi32(n, _mm512_set1_epi32(127)), 23));
+    _mm512_maskz_mov_ps(!zero_mask, _mm512_mul_ps(p, pow2n))
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
@@ -2325,6 +2348,10 @@ pub fn swiglu_fwd(h1: &[f32], g: &[f32], out: &mut [f32]) {
     let _prof = Prof::new(8);
     let n = h1.len();
     #[cfg(target_arch = "x86_64")]
+    if simd_tier() == SimdTier::Avx512F && n >= 16 {
+        unsafe { swiglu_fwd_avx512(h1.as_ptr(), g.as_ptr(), out.as_mut_ptr(), n); }
+        return;
+    }
     if simd_tier() != SimdTier::Scalar && n >= 8 {
         unsafe { swiglu_fwd_avx2(h1.as_ptr(), g.as_ptr(), out.as_mut_ptr(), n); }
         return;
@@ -2363,6 +2390,10 @@ pub fn swiglu_bwd(h1: &[f32], g: &[f32], dout: &[f32], dh1: &mut [f32], dg: &mut
     let _prof = Prof::new(9);
     let n = h1.len();
     #[cfg(target_arch = "x86_64")]
+    if simd_tier() == SimdTier::Avx512F && n >= 16 {
+        unsafe { swiglu_bwd_avx512(h1.as_ptr(), g.as_ptr(), dout.as_ptr(), dh1.as_mut_ptr(), dg.as_mut_ptr(), n); }
+        return;
+    }
     if simd_tier() != SimdTier::Scalar && n >= 8 {
         unsafe { swiglu_bwd_avx2(h1.as_ptr(), g.as_ptr(), dout.as_ptr(), dh1.as_mut_ptr(), dg.as_mut_ptr(), n); }
         return;
@@ -2406,6 +2437,55 @@ unsafe fn swiglu_bwd_avx2(
         let dsilu = sig * (1.0 + x * (1.0 - sig));
         *dg.add(i) = *dout.add(i) * silu;
         *dh1.add(i) = *dout.add(i) * *g.add(i) * dsilu;
+        i += 1;
+    }
+}
+
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn swiglu_fwd_avx512(h1: *const f32, g: *const f32, out: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let one = _mm512_set1_ps(1.0);
+    let zero = _mm512_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= n {
+        let x = _mm512_loadu_ps(h1.add(i));
+        let gv = _mm512_loadu_ps(g.add(i));
+        let sig = _mm512_div_ps(one, _mm512_add_ps(one, fast_exp_avx512(_mm512_sub_ps(zero, x))));
+        _mm512_storeu_ps(out.add(i), _mm512_mul_ps(_mm512_mul_ps(x, sig), gv));
+        i += 16;
+    }
+    while i < n {
+        let x = *h1.add(i);
+        *out.add(i) = x / (1.0 + fast_exp_scalar(-x)) * *g.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn swiglu_bwd_avx512(h1: *const f32, g: *const f32, dout: *const f32, dh1: *mut f32, dg: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let one = _mm512_set1_ps(1.0);
+    let zero = _mm512_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= n {
+        let x = _mm512_loadu_ps(h1.add(i));
+        let gv = _mm512_loadu_ps(g.add(i));
+        let dov = _mm512_loadu_ps(dout.add(i));
+        let sig = _mm512_div_ps(one, _mm512_add_ps(one, fast_exp_avx512(_mm512_sub_ps(zero, x))));
+        let silu = _mm512_mul_ps(x, sig);
+        let dsilu = _mm512_mul_ps(sig, _mm512_fmadd_ps(x, _mm512_sub_ps(one, sig), one));
+        _mm512_storeu_ps(dg.add(i), _mm512_mul_ps(dov, silu));
+        _mm512_storeu_ps(dh1.add(i), _mm512_mul_ps(_mm512_mul_ps(dov, gv), dsilu));
+        i += 16;
+    }
+    while i < n {
+        let x = *h1.add(i);
+        let sig = 1.0 / (1.0 + fast_exp_scalar(-x));
+        *dg.add(i) = *dout.add(i) * x * sig;
+        *dh1.add(i) = *dout.add(i) * *g.add(i) * sig * (1.0 + x * (1.0 - sig));
         i += 1;
     }
 }

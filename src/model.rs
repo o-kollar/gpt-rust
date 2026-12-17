@@ -84,6 +84,9 @@ impl ModelConfig {
     pub fn group_size(&self) -> usize {
         self.n_head / self.n_kv_head
     }
+    pub fn is_dense(&self) -> bool {
+        self.n_experts == 1 && self.top_k == 0
+    }
     pub fn n_sparse(&self) -> usize {
         self.n_experts.saturating_sub(1)
     }
