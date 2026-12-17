@@ -58,7 +58,16 @@ pub struct ModelConfig {
     pub use_embed_norm: bool,
     #[serde(default)]
     pub mtp_weight: f32, // >0 enables 1-step training-only Multi-Token Prediction head
+    /// RoPE context-extension factor s (1.0 = off). NTK-aware: theta base
+    /// 10000 -> 10000 * s^(hd/(hd-2)); with rope_interp, positions are
+    /// divided by s instead (position interpolation). Use one, not both.
+    #[serde(default = "default_rope_scale")]
+    pub rope_scale: f32,
+    #[serde(default)]
+    pub rope_interp: bool,
 }
+
+fn default_rope_scale() -> f32 { 1.0 }
 
 fn default_mlp_act() -> String {
     "swiglu".to_string()
@@ -90,7 +99,20 @@ impl ModelConfig {
             || self.use_embed_norm
             || self.mtp_weight > 0.0
     }
+    pub fn rope_is_default(&self) -> bool {
+        self.rope_scale == 1.0 && !self.rope_interp
+    }
+    /// Effective RoPE theta base under NTK-aware scaling.
+    pub fn rope_theta(&self) -> f32 {
+        let hd = self.head_dim() as f32;
+        if self.rope_scale == 1.0 || self.rope_interp || hd <= 2.0 {
+            10000.0
+        } else {
+            10000.0 * self.rope_scale.powf(hd / (hd - 2.0))
+        }
+    }
     pub fn validate(&self) {
+        assert!(self.rope_scale > 0.0, "rope_scale must be > 0");
         assert!(self.n_head > 0 && self.n_kv_head > 0);
         assert_eq!(
             self.n_embd % self.n_head,
@@ -133,6 +155,25 @@ pub fn compute_inner_dim(n_embd: usize, mlp_mult: f32) -> usize {
     ((raw + align - 1) / align) * align
 }
 
+/// RoPE cos/sin tables [block_size][hd/2] honouring rope_scale/rope_interp.
+pub fn build_rope_tables(c: &ModelConfig) -> (Vec<f32>, Vec<f32>) {
+    let hd = c.head_dim();
+    let half = hd / 2;
+    let theta_base = c.rope_theta();
+    let mut cos = vec![0.0f32; c.block_size * half];
+    let mut sin = vec![0.0f32; c.block_size * half];
+    for pos in 0..c.block_size {
+        let eff_pos = if c.rope_interp { pos as f32 / c.rope_scale } else { pos as f32 };
+        let off = pos * half;
+        for i in 0..half {
+            let theta = eff_pos / theta_base.powf(2.0 * i as f32 / hd as f32);
+            cos[off + i] = theta.cos();
+            sin[off + i] = theta.sin();
+        }
+    }
+    (cos, sin)
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CheckpointV4 {
     pub version: String,
@@ -145,6 +186,46 @@ pub struct CheckpointV4 {
     pub router_bias: Vec<Vec<f32>>,
 }
 
+
+// Exact legacy v4.1-gpt wire format (ModelConfig before rope_scale/rope_interp).
+// New saves with default RoPE stay 4.1; non-default RoPE saves as 4.2-gpt.
+#[derive(Serialize, Deserialize, Clone)]
+struct LegacyModelConfigV41 {
+    vocab_size: usize, n_embd: usize, n_head: usize, n_kv_head: usize, n_layer: usize,
+    block_size: usize, n_experts: usize, top_k: usize, inner_dim: usize,
+    use_rmsnorm_gamma: bool, use_qk_norm: bool, tie_weights: bool, router_grad: bool,
+    aux_loss_weight: f32, z_loss_weight: f32, eps_norm: f32, mlp_act: String,
+    moe_aux_free: bool, logit_cap: f32, canon_k: usize, attn_gate: u8,
+    use_embed_norm: bool, mtp_weight: f32,
+}
+impl From<&ModelConfig> for LegacyModelConfigV41 {
+    fn from(c: &ModelConfig) -> Self {
+        Self { vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
+            n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
+            inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
+            tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
+            z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
+            moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap, canon_k: c.canon_k,
+            attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm, mtp_weight: c.mtp_weight }
+    }
+}
+impl From<&LegacyModelConfigV41> for ModelConfig {
+    fn from(c: &LegacyModelConfigV41) -> Self {
+        Self { vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
+            n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
+            inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
+            tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
+            z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
+            moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap, canon_k: c.canon_k,
+            attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm, mtp_weight: c.mtp_weight, rope_scale: 1.0, rope_interp: false }
+    }
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct LegacyCheckpointV41 {
+    version: String, metadata: Option<String>, optimizer_step: usize,
+    config: LegacyModelConfigV41, param_data: Vec<f32>, param_m: Vec<f32>,
+    param_v: Vec<f32>, router_bias: Vec<Vec<f32>>,
+}
 
 // Exact legacy v4.0-gpt wire format (bincode is positional!). Kept only so
 // checkpoints saved before U-Net skip / value+x0 residuals / sliding-window
@@ -724,30 +805,86 @@ impl Workspace {
 // KV CACHE FOR O(T) AUTOREGRESSIVE INFERENCE
 // ============================================================================
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvCacheKind { F32, Q8 }
+impl KvCacheKind {
+    pub fn parse(v: &str) -> Self {
+        match v.to_lowercase().as_str() { "q8" | "int8" | "i8" => KvCacheKind::Q8, _ => KvCacheKind::F32 }
+    }
+    pub fn name(&self) -> &'static str { match self { KvCacheKind::F32 => "f32", KvCacheKind::Q8 => "q8" } }
+}
+
+/// Exact KV-cache bytes: f32 = 2(K,V)*L*block*kv_dim*4;
+/// q8 = 2*L*block*kv_dim (i8) + 2*L*block*n_kv_head*4 (per-token/head scales).
+pub fn kv_cache_bytes(c: &ModelConfig, kind: KvCacheKind) -> usize {
+    match kind {
+        KvCacheKind::F32 => 2 * c.n_layer * c.block_size * c.kv_dim() * 4,
+        KvCacheKind::Q8 => 2 * c.n_layer * c.block_size * c.kv_dim()
+            + 2 * c.n_layer * c.block_size * c.n_kv_head * 4,
+    }
+}
+
+/// GQA-fused decode attention on/off: env GPT_FUSED_ATTN=0|false|off disables
+/// (legacy per-Q-head loop, kept for A/B). Default on.
+pub fn fused_attn_enabled() -> bool {
+    match std::env::var("GPT_FUSED_ATTN") {
+        Ok(v) => !matches!(v.to_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => true,
+    }
+}
+
 pub struct KvCache {
-    // [n_layer][block_size][kv_dim]
+    pub kind: KvCacheKind,
+    // f32 storage [n_layer][block_size][kv_dim] (empty in q8 mode)
     pub k: AlignedBuf,
     pub v: AlignedBuf,
+    // q8 storage [n_layer][block_size][kv_dim] i8 + scales [n_layer][block_size][n_kv_head]
+    pub kq: Vec<i8>,
+    pub vq: Vec<i8>,
+    pub k_scale: Vec<f32>,
+    pub v_scale: Vec<f32>,
     pub canon1_hist: Vec<Vec<f32>>,
     pub canon2_hist: Vec<Vec<f32>>,
     pub len: usize,
     pub block_size: usize,
     pub kv_dim: usize,
+    pub n_kv_head: usize,
+    pub head_dim: usize,
+    /// GQA-fused online-softmax decode attention (default on; see env/flag).
+    pub fused: bool,
+    /// Chunked-prefill chunk size in tokens (<=1 = decode-step prefill).
+    pub prefill_chunk: usize,
 }
 
 impl KvCache {
-    pub fn new(c: &ModelConfig) -> Self {
+    pub fn new(c: &ModelConfig) -> Self { Self::new_with(c, KvCacheKind::F32) }
+    pub fn new_with(c: &ModelConfig, kind: KvCacheKind) -> Self {
         let sz = c.n_layer * c.block_size * c.kv_dim();
+        let sc_sz = c.n_layer * c.block_size * c.n_kv_head;
         let ck_sz = c.canon_k * c.n_embd;
         Self {
-            k: AlignedBuf::zeros(sz),
-            v: AlignedBuf::zeros(sz),
+            kind,
+            k: if kind == KvCacheKind::F32 { AlignedBuf::zeros(sz) } else { AlignedBuf::new() },
+            v: if kind == KvCacheKind::F32 { AlignedBuf::zeros(sz) } else { AlignedBuf::new() },
+            kq: if kind == KvCacheKind::Q8 { vec![0i8; sz] } else { Vec::new() },
+            vq: if kind == KvCacheKind::Q8 { vec![0i8; sz] } else { Vec::new() },
+            k_scale: if kind == KvCacheKind::Q8 { vec![0.0f32; sc_sz] } else { Vec::new() },
+            v_scale: if kind == KvCacheKind::Q8 { vec![0.0f32; sc_sz] } else { Vec::new() },
             canon1_hist: (0..c.n_layer).map(|_| vec![0.0f32; ck_sz]).collect(),
             canon2_hist: (0..c.n_layer).map(|_| vec![0.0f32; ck_sz]).collect(),
             len: 0,
             block_size: c.block_size,
             kv_dim: c.kv_dim(),
+            n_kv_head: c.n_kv_head,
+            head_dim: c.head_dim(),
+            fused: fused_attn_enabled(),
+            prefill_chunk: 256,
         }
+    }
+    /// Actual allocated KV bytes (excl. canon history, which is O(canon_k*d)).
+    pub fn memory_bytes(&self) -> usize {
+        (self.k.len() + self.v.len()) * 4 + self.kq.len() + self.vq.len()
+            + (self.k_scale.len() + self.v_scale.len()) * 4
     }
     #[inline]
     pub fn clear(&mut self) {
@@ -755,17 +892,214 @@ impl KvCache {
         for h in &mut self.canon1_hist { h.fill(0.0); }
         for h in &mut self.canon2_hist { h.fill(0.0); }
     }
-    #[inline]
-    fn layer_slice_mut(&mut self, li: usize) -> (&mut [f32], &mut [f32]) {
-        let stride = self.block_size * self.kv_dim;
-        let off = li * stride;
-        (&mut self.k[off..off + stride], &mut self.v[off..off + stride])
+    /// Store one token's K/V (post-RoPE) for layer `li` at `pos`.
+    pub fn write_token(&mut self, li: usize, pos: usize, k: &[f32], v: &[f32]) {
+        let kv = self.kv_dim;
+        match self.kind {
+            KvCacheKind::F32 => {
+                let off = (li * self.block_size + pos) * kv;
+                self.k[off..off + kv].copy_from_slice(k);
+                self.v[off..off + kv].copy_from_slice(v);
+            }
+            KvCacheKind::Q8 => {
+                let hd = self.head_dim;
+                let off = (li * self.block_size + pos) * kv;
+                let soff = (li * self.block_size + pos) * self.n_kv_head;
+                for h in 0..self.n_kv_head {
+                    for (src, dst, sc) in [
+                        (k, &mut self.kq, &mut self.k_scale),
+                        (v, &mut self.vq, &mut self.v_scale),
+                    ] {
+                        let s = &src[h * hd..(h + 1) * hd];
+                        let amax = s.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+                        let scale = if amax < 1e-12 { 1.0 } else { amax / 127.0 };
+                        sc[soff + h] = scale;
+                        let inv = 1.0 / scale;
+                        let d = &mut dst[off + h * hd..off + (h + 1) * hd];
+                        for j in 0..hd { d[j] = (s[j] * inv).round().clamp(-127.0, 127.0) as i8; }
+                    }
+                }
+            }
+        }
     }
     #[inline]
-    fn layer_slice(&self, li: usize) -> (&[f32], &[f32]) {
+    fn layer_f32(&self, li: usize) -> (&[f32], &[f32]) {
         let stride = self.block_size * self.kv_dim;
         let off = li * stride;
         (&self.k[off..off + stride], &self.v[off..off + stride])
+    }
+    #[inline]
+    fn layer_q8(&self, li: usize) -> (&[i8], &[i8], &[f32], &[f32]) {
+        let stride = self.block_size * self.kv_dim;
+        let off = li * stride;
+        let sstride = self.block_size * self.n_kv_head;
+        let soff = li * sstride;
+        (&self.kq[off..off + stride], &self.vq[off..off + stride],
+         &self.k_scale[soff..soff + sstride], &self.v_scale[soff..soff + sstride])
+    }
+}
+
+// ============================================================================
+// DECODE ATTENTION: GQA-fused online softmax vs legacy per-Q-head loop
+//   Fused: per KV head, K/V rows are read once for the whole Q-head group;
+//   context is tiled (64 tokens) with online softmax (running max/sum and
+//   rescaled accumulators) — no scores/exps arrays sized by context.
+//   Legacy: original loop (scores+exps arrays, shared KV re-read per Q head),
+//   kept bit-identical for A/B via GPT_FUSED_ATTN=0 / --fusedAttn=false.
+// ============================================================================
+
+const ATTN_TILE: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_decode_attn_f32(
+    q: &[f32], kc: &[f32], vc: &[f32], kv_dim: usize,
+    n_head: usize, n_kv_head: usize, hd: usize, num_k: usize,
+    attn_scale: f32, out: &mut [f32],
+) {
+    let grp = n_head / n_kv_head;
+    out[..n_head * hd].fill(0.0);
+    let mut m = [f32::NEG_INFINITY; 64];
+    let mut l = [0.0f32; 64];
+    debug_assert!(grp <= 64);
+    for kv_h in 0..n_kv_head {
+        for g in 0..grp { m[g] = f32::NEG_INFINITY; l[g] = 0.0; }
+        let kvh = kv_h * hd;
+        let mut tile = 0;
+        while tile < num_k {
+            let tile_end = (tile + ATTN_TILE).min(num_k);
+            for tk in tile..tile_end {
+                let kt = &kc[tk * kv_dim + kvh..tk * kv_dim + kvh + hd];
+                let vt = &vc[tk * kv_dim + kvh..tk * kv_dim + kvh + hd];
+                for g in 0..grp {
+                    let h = kv_h * grp + g;
+                    let sc = vec_dot_hd(&q[h * hd..(h + 1) * hd], kt) * attn_scale;
+                    if sc > m[g] {
+                        let alpha = fast_exp_scalar(m[g] - sc);
+                        vec_scale_hd(&mut out[h * hd..(h + 1) * hd], alpha);
+                        l[g] *= alpha;
+                        m[g] = sc;
+                    }
+                    let w = fast_exp_scalar(sc - m[g]);
+                    l[g] += w;
+                    vec_axpy_hd(&mut out[h * hd..(h + 1) * hd], w, vt);
+                }
+            }
+            tile = tile_end;
+        }
+        for g in 0..grp {
+            let h = kv_h * grp + g;
+            vec_scale_hd(&mut out[h * hd..(h + 1) * hd], 1.0 / l[g]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn legacy_decode_attn_f32(
+    q: &[f32], kc: &[f32], vc: &[f32], kv_dim: usize,
+    n_head: usize, n_kv_head: usize, hd: usize, num_k: usize,
+    attn_scale: f32, scores: &mut [f32], exps: &mut [f32], out: &mut [f32],
+) {
+    let grp = n_head / n_kv_head;
+    out[..n_head * hd].fill(0.0);
+    for h in 0..n_head {
+        let kvh = (h / grp) * hd;
+        let qt = &q[h * hd..(h + 1) * hd];
+        let mut mx = f32::NEG_INFINITY;
+        for tk in 0..num_k {
+            let sc = vec_dot(qt, &kc[tk * kv_dim + kvh..tk * kv_dim + kvh + hd]) * attn_scale;
+            scores[tk] = sc;
+            if sc > mx { mx = sc; }
+        }
+        let mut sum_e = 0.0f32;
+        for tk in 0..num_k {
+            let e = fast_exp_scalar(scores[tk] - mx);
+            exps[tk] = e;
+            sum_e += e;
+        }
+        let inv_s = 1.0 / sum_e;
+        let ao = &mut out[h * hd..(h + 1) * hd];
+        for tk in 0..num_k {
+            vec_axpy(ao, exps[tk] * inv_s, &vc[tk * kv_dim + kvh..tk * kv_dim + kvh + hd]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fused_decode_attn_q8(
+    q: &[f32], kq: &[i8], vq: &[i8], k_scale: &[f32], v_scale: &[f32],
+    kv_dim: usize, n_head: usize, n_kv_head: usize, hd: usize, num_k: usize,
+    attn_scale: f32, out: &mut [f32],
+) {
+    let grp = n_head / n_kv_head;
+    out[..n_head * hd].fill(0.0);
+    let mut m = [f32::NEG_INFINITY; 64];
+    let mut l = [0.0f32; 64];
+    debug_assert!(grp <= 64);
+    for kv_h in 0..n_kv_head {
+        for g in 0..grp { m[g] = f32::NEG_INFINITY; l[g] = 0.0; }
+        let kvh = kv_h * hd;
+        let mut tile = 0;
+        while tile < num_k {
+            let tile_end = (tile + ATTN_TILE).min(num_k);
+            for tk in tile..tile_end {
+                let kt = &kq[tk * kv_dim + kvh..tk * kv_dim + kvh + hd];
+                let vt = &vq[tk * kv_dim + kvh..tk * kv_dim + kvh + hd];
+                let ks = k_scale[tk * n_kv_head + kv_h] * attn_scale;
+                let vs = v_scale[tk * n_kv_head + kv_h];
+                for g in 0..grp {
+                    let h = kv_h * grp + g;
+                    let sc = vec_dot_q8(&q[h * hd..(h + 1) * hd], kt) * ks;
+                    if sc > m[g] {
+                        let alpha = fast_exp_scalar(m[g] - sc);
+                        vec_scale_hd(&mut out[h * hd..(h + 1) * hd], alpha);
+                        l[g] *= alpha;
+                        m[g] = sc;
+                    }
+                    let w = fast_exp_scalar(sc - m[g]);
+                    l[g] += w;
+                    vec_axpy_q8(&mut out[h * hd..(h + 1) * hd], w * vs, vt);
+                }
+            }
+            tile = tile_end;
+        }
+        for g in 0..grp {
+            let h = kv_h * grp + g;
+            vec_scale_hd(&mut out[h * hd..(h + 1) * hd], 1.0 / l[g]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn legacy_decode_attn_q8(
+    q: &[f32], kq: &[i8], vq: &[i8], k_scale: &[f32], v_scale: &[f32],
+    kv_dim: usize, n_head: usize, n_kv_head: usize, hd: usize, num_k: usize,
+    attn_scale: f32, scores: &mut [f32], exps: &mut [f32], out: &mut [f32],
+) {
+    let grp = n_head / n_kv_head;
+    out[..n_head * hd].fill(0.0);
+    for h in 0..n_head {
+        let kv_h = h / grp;
+        let kvh = kv_h * hd;
+        let qt = &q[h * hd..(h + 1) * hd];
+        let mut mx = f32::NEG_INFINITY;
+        for tk in 0..num_k {
+            let sc = vec_dot_q8(qt, &kq[tk * kv_dim + kvh..tk * kv_dim + kvh + hd])
+                * k_scale[tk * n_kv_head + kv_h] * attn_scale;
+            scores[tk] = sc;
+            if sc > mx { mx = sc; }
+        }
+        let mut sum_e = 0.0f32;
+        for tk in 0..num_k {
+            let e = fast_exp_scalar(scores[tk] - mx);
+            exps[tk] = e;
+            sum_e += e;
+        }
+        let inv_s = 1.0 / sum_e;
+        let ao = &mut out[h * hd..(h + 1) * hd];
+        for tk in 0..num_k {
+            vec_axpy_q8(ao, exps[tk] * inv_s * v_scale[tk * n_kv_head + kv_h],
+                        &vq[tk * kv_dim + kvh..tk * kv_dim + kvh + hd]);
+        }
     }
 }
 
@@ -815,20 +1149,7 @@ impl GPT {
         let grads = AlignedBuf::zeros(layout.total);
 
         let d = cfg.n_embd;
-        let hd = cfg.head_dim();
-        let half = hd / 2;
-
-        // Precompute RoPE tables
-        let mut rope_cos = vec![0.0f32; cfg.block_size * half];
-        let mut rope_sin = vec![0.0f32; cfg.block_size * half];
-        for pos in 0..cfg.block_size {
-            let off = pos * half;
-            for i in 0..half {
-                let theta = (pos as f32) / (10000.0f32).powf(2.0 * i as f32 / hd as f32);
-                rope_cos[off + i] = theta.cos();
-                rope_sin[off + i] = theta.sin();
-            }
-        }
+        let (rope_cos, rope_sin) = build_rope_tables(&cfg);
 
         // Initialization
         let (emb_std, proj_std, res_scale, router_std, lm_std) = if smart_init {
@@ -909,6 +1230,19 @@ impl GPT {
 
     pub fn total_params(&self) -> usize {
         self.layout.active_param_count()
+    }
+
+    /// Override context length and/or RoPE scaling after load (context
+    /// extension of a short-context checkpoint). Rebuilds RoPE tables sized
+    /// to the new block_size; KV caches must be created after this call.
+    pub fn set_context(&mut self, block_size: usize, rope_scale: Option<f32>, rope_interp: Option<bool>) {
+        if block_size > 0 { self.cfg.block_size = block_size; }
+        if let Some(v) = rope_scale { self.cfg.rope_scale = v; }
+        if let Some(v) = rope_interp { self.cfg.rope_interp = v; }
+        self.cfg.validate();
+        let (cos, sin) = build_rope_tables(&self.cfg);
+        self.rope_cos = cos;
+        self.rope_sin = sin;
     }
 
     #[inline]
@@ -2173,11 +2507,13 @@ impl GPT {
         ws.inf_rlog.ensure_len(ns);
         ws.inf_rprob.ensure_len(ns);
         ws.inf_logits.ensure_len(v_size);
-        if ws.inf_scores.len() < c.block_size {
-            ws.inf_scores.resize(c.block_size, 0.0);
-        }
-        if ws.inf_exps.len() < c.block_size {
-            ws.inf_exps.resize(c.block_size, 0.0);
+        if !kv_cache.fused || grp > 64 {
+            if ws.inf_scores.len() < c.block_size {
+                ws.inf_scores.resize(c.block_size, 0.0);
+            }
+            if ws.inf_exps.len() < c.block_size {
+                ws.inf_exps.resize(c.block_size, 0.0);
+            }
         }
 
         let use_relu2 = c.is_relu2();
@@ -2215,39 +2551,30 @@ impl GPT {
             rope_single_vec_inplace(&mut ws.inf_q[..d], nh, hd, cos_t, sin_t);
             rope_single_vec_inplace(&mut ws.inf_k[..kv], nkvh, hd, cos_t, sin_t);
 
-            let (kc, vc) = kv_cache.layer_slice_mut(li);
-            kc[pos * kv..(pos + 1) * kv].copy_from_slice(&ws.inf_k[..kv]);
-            vc[pos * kv..(pos + 1) * kv].copy_from_slice(&ws.inf_v[..kv]);
-
-            let (kc, vc) = kv_cache.layer_slice(li);
-            let tk_start = 0;
+            kv_cache.write_token(li, pos, &ws.inf_k[..kv], &ws.inf_v[..kv]);
             let num_k = seq_len_now;
-            ws.inf_attn[..d].fill(0.0);
-            for h in 0..nh {
-                let kv_h = h / grp;
-                let qt = &ws.inf_q[h * hd..(h + 1) * hd];
-                let kvh = kv_h * hd;
-                let mut mx = f32::NEG_INFINITY;
-                for tk in 0..num_k {
-                    let kpos = tk_start + tk;
-                    let kt = &kc[kpos * kv + kvh..kpos * kv + kvh + hd];
-                    let sc = vec_dot(qt, kt) * attn_scale;
-                    ws.inf_scores[tk] = sc;
-                    if sc > mx { mx = sc; }
+            match (kv_cache.kind, kv_cache.fused && grp <= 64) {
+                (KvCacheKind::F32, true) => {
+                    let (kc, vc) = kv_cache.layer_f32(li);
+                    fused_decode_attn_f32(&ws.inf_q[..d], kc, vc, kv, nh, nkvh, hd, num_k,
+                                          attn_scale, &mut ws.inf_attn[..d]);
                 }
-                let mut sum_e = 0.0f32;
-                for tk in 0..num_k {
-                    let e = fast_exp_scalar(ws.inf_scores[tk] - mx);
-                    ws.inf_exps[tk] = e;
-                    sum_e += e;
+                (KvCacheKind::F32, false) => {
+                    let (kc, vc) = kv_cache.layer_f32(li);
+                    legacy_decode_attn_f32(&ws.inf_q[..d], kc, vc, kv, nh, nkvh, hd, num_k,
+                                           attn_scale, &mut ws.inf_scores, &mut ws.inf_exps,
+                                           &mut ws.inf_attn[..d]);
                 }
-                let inv_s = 1.0 / sum_e;
-                let ao = &mut ws.inf_attn[h * hd..(h + 1) * hd];
-                for tk in 0..num_k {
-                    let w = ws.inf_exps[tk] * inv_s;
-                    let kpos = tk_start + tk;
-                    let vt = &vc[kpos * kv + kvh..kpos * kv + kvh + hd];
-                    vec_axpy(ao, w, vt);
+                (KvCacheKind::Q8, true) => {
+                    let (kq, vq, ks, vs) = kv_cache.layer_q8(li);
+                    fused_decode_attn_q8(&ws.inf_q[..d], kq, vq, ks, vs, kv, nh, nkvh, hd,
+                                         num_k, attn_scale, &mut ws.inf_attn[..d]);
+                }
+                (KvCacheKind::Q8, false) => {
+                    let (kq, vq, ks, vs) = kv_cache.layer_q8(li);
+                    legacy_decode_attn_q8(&ws.inf_q[..d], kq, vq, ks, vs, kv, nh, nkvh, hd,
+                                          num_k, attn_scale, &mut ws.inf_scores,
+                                          &mut ws.inf_exps, &mut ws.inf_attn[..d]);
                 }
             }
 
@@ -2347,6 +2674,259 @@ impl GPT {
     }
 
     // ------------------------------------------------------------------
+    // CHUNKED PREFILL: batched forward over prompt chunks, writing K/V into
+    // the cache. Weights are read once per chunk (not per token) and only
+    // the last position's logits are computed. Falls back to decode_step
+    // when canon conv is on (its ring-buffer state is per-token) or when
+    // kv_cache.prefill_chunk <= 1 (A/B decode-only prefill).
+    // Returns logits for the position after the last prefilled token.
+    // ------------------------------------------------------------------
+    pub fn prefill<'a>(
+        &self,
+        tokens: &[usize],
+        start_pos: usize,
+        kv_cache: &mut KvCache,
+        ws: &'a mut Workspace,
+    ) -> &'a [f32] {
+        assert!(!tokens.is_empty(), "prefill: empty tokens");
+        assert!(start_pos + tokens.len() <= self.cfg.block_size, "prefill exceeds block_size");
+        if self.cfg.canon_k > 0 || kv_cache.prefill_chunk <= 1 {
+            let mut last = start_pos;
+            for (i, &tok) in tokens.iter().enumerate() {
+                last = start_pos + i;
+                let _ = self.decode_step(tok, last, kv_cache, ws);
+            }
+            let _ = last;
+            return &ws.inf_logits[..self.cfg.vocab_size];
+        }
+        let chunk = kv_cache.prefill_chunk;
+        let mut done = 0usize;
+        while done < tokens.len() {
+            let n = chunk.min(tokens.len() - done);
+            let is_last = done + n == tokens.len();
+            self.prefill_chunk_fwd(&tokens[done..done + n], start_pos + done, kv_cache, ws, is_last);
+            done += n;
+        }
+        kv_cache.len = start_pos + tokens.len();
+        &ws.inf_logits[..self.cfg.vocab_size]
+    }
+
+    fn prefill_chunk_fwd(
+        &self,
+        tokens: &[usize],
+        start_pos: usize,
+        kv_cache: &mut KvCache,
+        ws: &mut Workspace,
+        want_logits: bool,
+    ) {
+        let c = &self.cfg;
+        let t_tot = tokens.len();
+        let d = c.n_embd;
+        let nh = c.n_head;
+        let nkvh = c.n_kv_head;
+        let hd = c.head_dim();
+        let kv = c.kv_dim();
+        let inner = c.inner_dim;
+        let ns = c.n_sparse();
+        let top_k = c.top_k;
+        let v_size = c.vocab_size;
+        let attn_scale = 1.0 / (hd as f32).sqrt();
+        let use_relu2 = c.is_relu2();
+        let attn_gate_mode = c.attn_gate;
+
+        ws.pos_ids.resize(t_tot, 0);
+        for i in 0..t_tot { ws.pos_ids[i] = start_pos + i; }
+        ws.inf_x.ensure_len(t_tot * d);
+        ws.inf_ln.ensure_len(t_tot * d);
+        ws.inf_rstd.ensure_len(t_tot * nh);
+        ws.inf_q.ensure_len(t_tot * d);
+        ws.inf_k.ensure_len(t_tot * kv);
+        ws.inf_v.ensure_len(t_tot * kv);
+        ws.inf_attn.ensure_len(t_tot * d);
+        ws.inf_proj.ensure_len(t_tot * d);
+        ws.inf_h1.ensure_len(t_tot * inner);
+        ws.inf_gate.ensure_len(t_tot * inner);
+        ws.inf_act.ensure_len(t_tot * inner);
+        ws.inf_rlog.ensure_len(t_tot * ns);
+        ws.inf_rprob.ensure_len(ns);
+        ws.inf_logits.ensure_len(v_size);
+        ws.inf_eout.ensure_len(d);
+
+        let wte = self.layout.wte.slice(&self.params);
+        for (t, &tok) in tokens.iter().enumerate() {
+            ws.inf_x[t * d..(t + 1) * d].copy_from_slice(&wte[tok * d..(tok + 1) * d]);
+        }
+        if c.use_embed_norm {
+            rmsnorm_fwd(&ws.inf_x[..t_tot * d], self.layout.embed_norm_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_proj[..t_tot * d], &mut ws.inf_rstd[..t_tot], t_tot, d, c.eps_norm);
+            ws.inf_x[..t_tot * d].copy_from_slice(&ws.inf_proj[..t_tot * d]);
+        }
+
+        for li in 0..c.n_layer {
+            let ll = &self.layout.layers[li];
+            rmsnorm_fwd(&ws.inf_x[..t_tot * d], ll.ln1_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_ln[..t_tot * d], &mut ws.inf_rstd[..t_tot], t_tot, d, c.eps_norm);
+            sgemm_nn(t_tot, d, d, 1.0, &ws.inf_ln[..t_tot * d], d, ll.wq.slice(&self.params), d, 0.0, &mut ws.inf_q[..t_tot * d], d);
+            sgemm_nn(t_tot, d, kv, 1.0, &ws.inf_ln[..t_tot * d], d, ll.wk.slice(&self.params), kv, 0.0, &mut ws.inf_k[..t_tot * kv], kv);
+            sgemm_nn(t_tot, d, kv, 1.0, &ws.inf_ln[..t_tot * d], d, ll.wv.slice(&self.params), kv, 0.0, &mut ws.inf_v[..t_tot * kv], kv);
+            if c.use_qk_norm {
+                rmsnorm_fwd(&ws.inf_q[..t_tot * d], ll.q_norm_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_proj[..t_tot * d], &mut ws.inf_rstd[..t_tot * nh], t_tot * nh, hd, c.eps_norm);
+                ws.inf_q[..t_tot * d].copy_from_slice(&ws.inf_proj[..t_tot * d]);
+                rmsnorm_fwd(&ws.inf_k[..t_tot * kv], ll.k_norm_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_proj[..t_tot * kv], &mut ws.inf_rstd[..t_tot * nkvh], t_tot * nkvh, hd, c.eps_norm);
+                ws.inf_k[..t_tot * kv].copy_from_slice(&ws.inf_proj[..t_tot * kv]);
+            }
+            rope_inplace_fwd(&mut ws.inf_q[..t_tot * d], t_tot, nh, hd, &ws.pos_ids, &self.rope_cos, &self.rope_sin);
+            rope_inplace_fwd(&mut ws.inf_k[..t_tot * kv], t_tot, nkvh, hd, &ws.pos_ids, &self.rope_cos, &self.rope_sin);
+
+            // Write chunk K/V into cache, then attend from cache (past + chunk).
+            for t in 0..t_tot {
+                kv_cache.write_token(li, start_pos + t,
+                                     &ws.inf_k[t * kv..(t + 1) * kv],
+                                     &ws.inf_v[t * kv..(t + 1) * kv]);
+            }
+            // f32 + sizeable chunk: GEMM-form attention (scores = Q K^T,
+            // out = P V per head; causal mask in softmax). Else per-query
+            // fused online softmax (also the q8-cache path).
+            let gemm_attn = kv_cache.kind == KvCacheKind::F32 && t_tot >= 32
+                && std::env::var("GPT_PREFILL_GEMM").map(|v| v != "0").unwrap_or(true);
+            if gemm_attn {
+                let num_k_max = start_pos + t_tot;
+                if ws.inf_scores.len() < t_tot * num_k_max {
+                    ws.inf_scores.resize(t_tot * num_k_max, 0.0);
+                }
+                let grp = nh / nkvh;
+                for h in 0..nh {
+                    let kvh = (h / grp) * hd;
+                    {
+                        let (kc, _) = kv_cache.layer_f32(li);
+                        sgemm_nt(t_tot, hd, num_k_max, attn_scale,
+                                 &ws.inf_q[h * hd..], d, &kc[kvh..], kv,
+                                 0.0, &mut ws.inf_scores[..t_tot * num_k_max], num_k_max);
+                    }
+                    for t in 0..t_tot {
+                        let valid = start_pos + t + 1;
+                        let row = &mut ws.inf_scores[t * num_k_max..(t + 1) * num_k_max];
+                        let mx = row[..valid].iter().fold(f32::NEG_INFINITY, |a, &x| a.max(x));
+                        let mut sum_e = 0.0f32;
+                        for j in 0..valid {
+                            let e = fast_exp_scalar(row[j] - mx);
+                            row[j] = e;
+                            sum_e += e;
+                        }
+                        let inv = 1.0 / sum_e;
+                        for j in 0..valid { row[j] *= inv; }
+                        for j in valid..num_k_max { row[j] = 0.0; }
+                    }
+                    let (_, vc) = kv_cache.layer_f32(li);
+                    sgemm_nn(t_tot, num_k_max, hd, 1.0,
+                             &ws.inf_scores[..t_tot * num_k_max], num_k_max, &vc[kvh..], kv,
+                             0.0, &mut ws.inf_attn[h * hd..], d);
+                }
+            } else {
+                for t in 0..t_tot {
+                    let num_k = start_pos + t + 1;
+                    let (q_part, attn_part) = (&ws.inf_q[t * d..(t + 1) * d], &mut ws.inf_attn[t * d..(t + 1) * d]);
+                    match kv_cache.kind {
+                        KvCacheKind::F32 => {
+                            let (kc, vc) = kv_cache.layer_f32(li);
+                            fused_decode_attn_f32(q_part, kc, vc, kv, nh, nkvh, hd, num_k, attn_scale, attn_part);
+                        }
+                        KvCacheKind::Q8 => {
+                            let (kq, vq, ks, vs) = kv_cache.layer_q8(li);
+                            fused_decode_attn_q8(q_part, kq, vq, ks, vs, kv, nh, nkvh, hd, num_k, attn_scale, attn_part);
+                        }
+                    }
+                }
+            }
+
+            if let (Some(gw), Some(gb)) = (ll.attn_gate_w, ll.attn_gate_b) {
+                let gdim = if attn_gate_mode == 1 { nh } else { d };
+                ws.inf_gate_log.ensure_len(t_tot * gdim);
+                ws.inf_gate_p.ensure_len(t_tot * gdim);
+                sgemm_nn(t_tot, d, gdim, 1.0, &ws.inf_ln[..t_tot * d], d, gw.slice(&self.params), gdim, 0.0, &mut ws.inf_gate_log[..t_tot * gdim], gdim);
+                ws.inf_proj[..t_tot * d].copy_from_slice(&ws.inf_attn[..t_tot * d]);
+                attn_gate_fwd(&ws.inf_proj[..t_tot * d], &ws.inf_gate_log[..t_tot * gdim], gb.slice(&self.params),
+                              &mut ws.inf_gate_p[..t_tot * gdim], &mut ws.inf_attn[..t_tot * d],
+                              t_tot, d, nh, attn_gate_mode);
+            }
+            sgemm_nn(t_tot, d, d, 1.0, &ws.inf_attn[..t_tot * d], d, ll.wo.slice(&self.params), d, 1.0, &mut ws.inf_x[..t_tot * d], d);
+
+            rmsnorm_fwd(&ws.inf_x[..t_tot * d], ll.ln2_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_ln[..t_tot * d], &mut ws.inf_rstd[..t_tot], t_tot, d, c.eps_norm);
+            sgemm_nn(t_tot, d, inner, 1.0, &ws.inf_ln[..t_tot * d], d, ll.fc1[0].slice(&self.params), inner, 0.0, &mut ws.inf_h1[..t_tot * inner], inner);
+            if use_relu2 {
+                relu2_fwd(&ws.inf_h1[..t_tot * inner], &mut ws.inf_act[..t_tot * inner]);
+            } else {
+                sgemm_nn(t_tot, d, inner, 1.0, &ws.inf_ln[..t_tot * d], d, ll.gate[0].slice(&self.params), inner, 0.0, &mut ws.inf_gate[..t_tot * inner], inner);
+                swiglu_fwd(&ws.inf_h1[..t_tot * inner], &ws.inf_gate[..t_tot * inner], &mut ws.inf_act[..t_tot * inner]);
+            }
+            sgemm_nn(t_tot, inner, d, 1.0, &ws.inf_act[..t_tot * inner], inner, ll.fc2[0].slice(&self.params), d, 1.0, &mut ws.inf_x[..t_tot * d], d);
+
+            if top_k > 0 {
+                let mr = ll.moe_router.expect("moe_router missing");
+                sgemm_nn(t_tot, d, ns, 1.0, &ws.inf_ln[..t_tot * d], d, mr.slice(&self.params), ns, 0.0, &mut ws.inf_rlog[..t_tot * ns], ns);
+                let rbias = &self.router_bias[li];
+                let mut sel_e = [0usize; 64];
+                let mut sel_w = [0.0f32; 64];
+                for t in 0..t_tot {
+                    let rl = &ws.inf_rlog[t * ns..(t + 1) * ns];
+                    if c.moe_aux_free {
+                        for e in 0..ns { ws.inf_rprob[e] = sigmoid_scalar(rl[e]); }
+                    } else {
+                        let mx = vec_max(rl);
+                        let mut sum_e = 0.0f32;
+                        for e in 0..ns {
+                            let ev = fast_exp_scalar(rl[e] - mx);
+                            ws.inf_rprob[e] = ev;
+                            sum_e += ev;
+                        }
+                        let inv_s = 1.0 / sum_e;
+                        for e in 0..ns { ws.inf_rprob[e] *= inv_s; }
+                    }
+                    let mut s_sum = 0.0f32;
+                    for a in 0..top_k {
+                        let mut be = 0;
+                        let mut bp = f32::NEG_INFINITY;
+                        for e in 0..ns {
+                            let sc = if c.moe_aux_free { ws.inf_rprob[e] + rbias[e] } else { ws.inf_rprob[e] };
+                            if !(0..a).any(|p| sel_e[p] == e) && sc > bp { bp = sc; be = e; }
+                        }
+                        sel_e[a] = be;
+                        sel_w[a] = ws.inf_rprob[be];
+                        s_sum += ws.inf_rprob[be];
+                    }
+                    let inv_sel = 1.0 / (s_sum + 1e-8);
+                    let xt = &ws.inf_ln[t * d..(t + 1) * d];
+                    for a in 0..top_k {
+                        let exp_i = sel_e[a] + 1;
+                        let w = sel_w[a] * inv_sel;
+                        sgemm_nn(1, d, inner, 1.0, xt, d, ll.fc1[exp_i].slice(&self.params), inner, 0.0, &mut ws.inf_h1[..inner], inner);
+                        if use_relu2 {
+                            relu2_fwd(&ws.inf_h1[..inner], &mut ws.inf_act[..inner]);
+                        } else {
+                            sgemm_nn(1, d, inner, 1.0, xt, d, ll.gate[exp_i].slice(&self.params), inner, 0.0, &mut ws.inf_gate[..inner], inner);
+                            swiglu_fwd(&ws.inf_h1[..inner], &ws.inf_gate[..inner], &mut ws.inf_act[..inner]);
+                        }
+                        sgemm_nn(1, inner, d, w, &ws.inf_act[..inner], inner, ll.fc2[exp_i].slice(&self.params), d, 1.0, &mut ws.inf_x[t * d..(t + 1) * d], d);
+                    }
+                }
+            }
+        }
+
+        if want_logits {
+            let last = t_tot - 1;
+            rmsnorm_fwd(&ws.inf_x[last * d..(last + 1) * d], self.layout.ln_f_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_ln[..d], &mut ws.inf_rstd[..1], 1, d, c.eps_norm);
+            if let Some(lm) = self.layout.lm_head {
+                sgemm_nn(1, d, v_size, 1.0, &ws.inf_ln[..d], d, lm.slice(&self.params), v_size, 0.0, &mut ws.inf_logits[..v_size], v_size);
+            } else {
+                sgemm_nt(1, d, v_size, 1.0, &ws.inf_ln[..d], d, wte, d, 0.0, &mut ws.inf_logits[..v_size], v_size);
+            }
+            if c.logit_cap > 0.0 {
+                let cap = c.logit_cap;
+                let inv_cap = 1.0 / cap;
+                for v in &mut ws.inf_logits[..v_size] { *v = cap * (*v * inv_cap).tanh(); }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
     // CHECKPOINT SAVE / LOAD (v2.0 + legacy v1.0-gpt reader!)
     // ------------------------------------------------------------------
 
@@ -2360,14 +2940,27 @@ impl GPT {
             param_m.extend_from_slice(&opt.m[off..off + len]);
             param_v.extend_from_slice(&opt.v[off..off + len]);
         }
-        let is_v4 = self.cfg.is_v4();
+        let is_v4 = self.cfg.is_v4() || !self.cfg.rope_is_default();
         let is_v3 = self.cfg.is_relu2() || self.cfg.moe_aux_free || self.cfg.logit_cap > 0.0 || self.cfg.n_experts == 1;
-        let bytes = if is_v4 {
+        let bytes = if is_v4 && !self.cfg.rope_is_default() {
             let cp = CheckpointV4 {
-                version: "4.1-gpt".to_string(),
+                version: "4.2-gpt".to_string(),
                 metadata: Some(serde_json::to_string(&meta).unwrap_or_default()),
                 optimizer_step: step,
                 config: self.cfg.clone(),
+                param_data,
+                param_m,
+                param_v,
+                router_bias: self.router_bias.clone(),
+            };
+            bincode::serialize(&cp).unwrap()
+        } else if is_v4 {
+            // Default RoPE: keep exact 4.1 wire format for older builds.
+            let cp = LegacyCheckpointV41 {
+                version: "4.1-gpt".to_string(),
+                metadata: Some(serde_json::to_string(&meta).unwrap_or_default()),
+                optimizer_step: step,
+                config: LegacyModelConfigV41::from(&self.cfg),
                 param_data,
                 param_m,
                 param_v,
@@ -2425,16 +3018,16 @@ impl GPT {
             };
             bincode::serialize(&cp).unwrap()
         };
-        let ver = if is_v4 { "4.1-gpt" } else if is_v3 { "3.0-gpt" } else { "2.0-gpt" };
+        let ver = if is_v4 && !self.cfg.rope_is_default() { "4.2-gpt" } else if is_v4 { "4.1-gpt" } else if is_v3 { "3.0-gpt" } else { "2.0-gpt" };
         fs::write(fp, &bytes).unwrap();
         println!("Saved checkpoint to {} ({}, {:.2} MB)", fp, ver, bytes.len() as f64 / 1_048_576.0);
     }
 
     pub fn load_checkpoint_file(fp: &str, smart_init_unused: bool) -> (Self, AdamW, usize) {
         let bytes = fs::read(fp).unwrap_or_else(|e| panic!("Cannot read checkpoint {}: {}", fp, e));
-        // Try current v4.1 first
+        // Try current v4.2 first (config carries rope_scale/rope_interp)
         if let Ok(cp) = bincode::deserialize::<CheckpointV4>(&bytes) {
-            if cp.version == "4.1-gpt" {
+            if cp.version == "4.2-gpt" {
                 let mut dummy_rng = rand::thread_rng();
                 let mut model = GPT::new(cp.config.clone(), smart_init_unused, &mut dummy_rng);
                 let mut opt = AdamW::new(model.layout.total, 0.001, 0.9, 0.95, 0.0);
@@ -2452,7 +3045,34 @@ impl GPT {
                 }
                 opt.t = cp.optimizer_step;
                 println!(
-                    "Loaded checkpoint {} (v4.1-gpt, {} params, step {}, {:.2} MB)",
+                    "Loaded checkpoint {} (v4.2-gpt, {} params, step {}, {:.2} MB)",
+                    fp, src_off, cp.optimizer_step, bytes.len() as f64 / 1_048_576.0
+                );
+                return (model, opt, cp.optimizer_step);
+            }
+        }
+        // Legacy v4.1-gpt (pre-RoPE-scaling config): migrate with rope defaults.
+        if let Ok(cp) = bincode::deserialize::<LegacyCheckpointV41>(&bytes) {
+            if cp.version == "4.1-gpt" {
+                let cfg = ModelConfig::from(&cp.config);
+                let mut dummy_rng = rand::thread_rng();
+                let mut model = GPT::new(cfg, smart_init_unused, &mut dummy_rng);
+                let mut opt = AdamW::new(model.layout.total, 0.001, 0.9, 0.95, 0.0);
+                let mut src_off = 0usize;
+                for &(off, len, _) in &model.layout.wd_spans {
+                    model.params[off..off + len].copy_from_slice(&cp.param_data[src_off..src_off + len]);
+                    opt.m[off..off + len].copy_from_slice(&cp.param_m[src_off..src_off + len]);
+                    opt.v[off..off + len].copy_from_slice(&cp.param_v[src_off..src_off + len]);
+                    src_off += len;
+                }
+                if cp.router_bias.len() == model.router_bias.len() {
+                    for (dst, src) in model.router_bias.iter_mut().zip(cp.router_bias.iter()) {
+                        if dst.len() == src.len() { dst.copy_from_slice(src); }
+                    }
+                }
+                opt.t = cp.optimizer_step;
+                println!(
+                    "Loaded checkpoint {} (v4.1-gpt migrated, {} params, step {}, {:.2} MB)",
                     fp, src_off, cp.optimizer_step, bytes.len() as f64 / 1_048_576.0
                 );
                 return (model, opt, cp.optimizer_step);
@@ -2473,7 +3093,7 @@ impl GPT {
                     z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
                     moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
                     canon_k: c.canon_k, attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm,
-                    mtp_weight: c.mtp_weight,
+                    mtp_weight: c.mtp_weight, rope_scale: 1.0, rope_interp: false,
                 };
                 let mut dummy_rng = rand::thread_rng();
                 let mut model = GPT::new(cfg, smart_init_unused, &mut dummy_rng);
@@ -2510,7 +3130,7 @@ impl GPT {
                     tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
                     z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
                     moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
-                    canon_k: 0, attn_gate: 0, use_embed_norm: false, mtp_weight: 0.0,
+                    canon_k: 0, attn_gate: 0, use_embed_norm: false, mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
                 };
                 let mut dummy_rng = rand::thread_rng();
                 let mut model = GPT::new(cfg, smart_init_unused, &mut dummy_rng);
@@ -2562,7 +3182,7 @@ impl GPT {
                     canon_k: 0,
                     attn_gate: 0,
                     use_embed_norm: false,
-                    mtp_weight: 0.0,
+                    mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
                 };
                 let mut dummy_rng = rand::thread_rng();
                 let mut model = GPT::new(cfg, smart_init_unused, &mut dummy_rng);
@@ -2609,7 +3229,7 @@ impl GPT {
             canon_k: 0,
             attn_gate: 0,
             use_embed_norm: false,
-            mtp_weight: 0.0,
+            mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
         };
         let mut dummy_rng = rand::thread_rng();
         let mut model = GPT::new(cfg, false, &mut dummy_rng);
@@ -2897,7 +3517,7 @@ mod tests {
             canon_k: 0,
             attn_gate: 0,
             use_embed_norm: false,
-            mtp_weight: 0.0,
+            mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
         };
         let mut model = GPT::new(cfg.clone(), true, &mut rng);
         // Slightly larger weights so gradients aren't tiny
@@ -2994,7 +3614,7 @@ mod tests {
             canon_k: 0,
             attn_gate: 0,
             use_embed_norm: false,
-            mtp_weight: 0.0,
+            mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
         };
         let mut model = GPT::new(cfg.clone(), true, &mut rng);
         for x in model.params.iter_mut() {
@@ -3072,7 +3692,7 @@ mod tests {
             canon_k: 0,
             attn_gate: 0,
             use_embed_norm: false,
-            mtp_weight: 0.0,
+            mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
         };
         let mut model = GPT::new(cfg.clone(), true, &mut rng);
         for x in model.params.iter_mut() { *x *= 2.0; }
@@ -3135,7 +3755,7 @@ mod tests {
             canon_k: 0,
             attn_gate: 0,
             use_embed_norm: false,
-            mtp_weight: 0.0,
+            mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
         };
         let model = GPT::new(cfg.clone(), true, &mut rng);
         let mut ws = Workspace::new(&cfg);
@@ -3189,7 +3809,7 @@ mod tests {
                 canon_k: 3,
                 attn_gate: gate_mode,
                     use_embed_norm: true,
-                mtp_weight: 0.3,
+                mtp_weight: 0.3, rope_scale: 1.0, rope_interp: false,
             };
             let mut model = GPT::new(cfg.clone(), true, &mut rng);
             // Perturb zero-init params so all paths receive non-zero grads
@@ -3259,6 +3879,99 @@ mod tests {
                 (full_loss - dec_loss).abs() < 1e-3,
                 "v4 gate={gate_mode} KV-cache mismatch: full={full_loss} dec={dec_loss}"
             );
+        }
+    }
+
+    fn ctx_test_cfg() -> ModelConfig {
+        ModelConfig {
+            vocab_size: 32, n_embd: 96, n_head: 4, n_kv_head: 2, n_layer: 2,
+            block_size: 64, n_experts: 1, top_k: 0, inner_dim: 768,
+            use_rmsnorm_gamma: true, use_qk_norm: true, tie_weights: true,
+            router_grad: true, aux_loss_weight: 0.0, z_loss_weight: 0.0,
+            eps_norm: 1e-5, mlp_act: "swiglu".to_string(), moe_aux_free: false,
+            logit_cap: 0.0, canon_k: 0, attn_gate: 0, use_embed_norm: true,
+            mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
+        }
+    }
+
+    #[test]
+    fn test_fused_vs_legacy_and_q8_kv_decode() {
+        use rand::SeedableRng;
+        let cfg = ctx_test_cfg();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let model = GPT::new(cfg.clone(), true, &mut rng);
+        let toks: Vec<usize> = (0..40).map(|i| (i * 7 + 3) % 32).collect();
+        let run = |kind: KvCacheKind, fused: bool| -> Vec<f32> {
+            let mut kv = KvCache::new_with(&cfg, kind);
+            kv.fused = fused;
+            let mut ws = Workspace::new(&cfg);
+            let mut last = Vec::new();
+            for (pos, &t) in toks.iter().enumerate() {
+                last = model.decode_step(t, pos, &mut kv, &mut ws).to_vec();
+            }
+            assert_eq!(kv.memory_bytes(), kv_cache_bytes(&cfg, kind));
+            last
+        };
+        let legacy = run(KvCacheKind::F32, false);
+        let fused = run(KvCacheKind::F32, true);
+        let max_d = legacy.iter().zip(&fused).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_d < 1e-4, "fused vs legacy logit drift {max_d}");
+        let q8 = run(KvCacheKind::Q8, true);
+        let q8_legacy = run(KvCacheKind::Q8, false);
+        let max_d8 = q8.iter().zip(&q8_legacy).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_d8 < 1e-4, "q8 fused vs legacy drift {max_d8}");
+        let drift = legacy.iter().zip(&q8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(drift < 0.05, "q8 KV logit drift too large {drift}");
+        assert!(kv_cache_bytes(&cfg, KvCacheKind::Q8) < kv_cache_bytes(&cfg, KvCacheKind::F32) / 3);
+    }
+
+    #[test]
+    fn test_prefill_matches_decode() {
+        use rand::SeedableRng;
+        let cfg = ctx_test_cfg();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(11);
+        let model = GPT::new(cfg.clone(), true, &mut rng);
+        let toks: Vec<usize> = (0..37).map(|i| (i * 5 + 1) % 32).collect();
+        for kind in [KvCacheKind::F32, KvCacheKind::Q8] {
+            let mut kv1 = KvCache::new_with(&cfg, kind);
+            let mut ws1 = Workspace::new(&cfg);
+            let mut last = Vec::new();
+            for (pos, &t) in toks.iter().enumerate() {
+                last = model.decode_step(t, pos, &mut kv1, &mut ws1).to_vec();
+            }
+            let mut kv2 = KvCache::new_with(&cfg, kind);
+            kv2.prefill_chunk = 64; // >=32: exercises GEMM-form prefill attention (f32)
+            let mut ws2 = Workspace::new(&cfg);
+            let pre = model.prefill(&toks, 0, &mut kv2, &mut ws2).to_vec();
+            let max_d = last.iter().zip(&pre).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_d < 1e-3, "prefill vs decode ({kind:?}) drift {max_d}");
+            assert_eq!(kv2.len, toks.len());
+            // Continue decoding after prefill: must match decode-only continuation.
+            let a = model.decode_step(9, toks.len(), &mut kv1, &mut ws1).to_vec();
+            let b = model.decode_step(9, toks.len(), &mut kv2, &mut ws2).to_vec();
+            let max_d = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(max_d < 1e-3, "post-prefill decode ({kind:?}) drift {max_d}");
+        }
+    }
+
+    #[test]
+    fn test_rope_scaling_tables() {
+        let mut cfg = ctx_test_cfg();
+        cfg.block_size = 4096;
+        let (cos1, _) = build_rope_tables(&cfg);
+        assert_eq!(cos1.len(), 4096 * 12);
+        // NTK-aware: theta grows with scale; tables differ at large positions.
+        cfg.rope_scale = 8.0;
+        assert!(cfg.rope_theta() > 10000.0);
+        let (cos_ntk, _) = build_rope_tables(&cfg);
+        assert!((cos1[4000 * 12 + 11] - cos_ntk[4000 * 12 + 11]).abs() > 1e-3);
+        // Position interpolation: pos 4096/scale=512 table row equals unscaled 512.
+        cfg.rope_interp = true;
+        let (cos_pi, sin_pi) = build_rope_tables(&cfg);
+        let (_, sin1) = build_rope_tables(&ModelConfig { rope_scale: 1.0, rope_interp: false, ..cfg.clone() });
+        for i in 0..12 {
+            assert!((cos_pi[4088 * 12 + i] - cos1[511 * 12 + i]).abs() < 1e-6);
+            let _ = sin_pi[i] + sin1[i];
         }
     }
 }

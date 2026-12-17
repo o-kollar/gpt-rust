@@ -222,7 +222,8 @@ sample  4: [The king ]in the turn cost, because in accusation
 
 ## Complete CLI Reference
 
-- **Subcommands:** `train-tokenizer`, `train`, `eval`, `quantize`, `inference`
+- **Subcommands:** `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `bench-ctx`
+- **Long context:** `--kvCache=f32|q8|both`, `--fusedAttn=true|false` (env `GPT_FUSED_ATTN=0`), `--prefillChunk=256`, `--ropeScale=1.0` (NTK), `--ropeInterp=false` (position interpolation), `--ctxSize=0` (override block_size on load). At embd96 L4, ctx4096: fused decode ~850 tok/s (+24% vs legacy), chunked prefill ~3.5k tok/s (2.7× decode-only), Q8 KV 1.84 MB vs 6.29 MB f32 but slower decode here (memory opt-in). Full table + RoPE/MQA results + honest 1M limits in OPTIMIZATION-RL.md.
 - **Model:** `--n_embd`, `--n_head`, `--n_kv_head`, `--n_layer`, `--blockSize`, `--rmsnormGamma`, `--qkNorm`, `--tieWeights`
 - **MoE & MLP:** `--n_experts`, `--top_k`, `--mlpMult`, `--mlpAct=swiglu|relu2`, `--moeGate=softmax|sigmoid`, `--biasGamma`, `--auxLoss`, `--zLoss`, `--routerGrad`
 - **v3/v4 Architecture:** `--logitCap`, `--canonConv=0|4`, `--attnGate=none|head|full`, `--embedNorm`, `--mtpWeight`

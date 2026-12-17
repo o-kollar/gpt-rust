@@ -6,7 +6,8 @@ No ML frameworks. CPU only.
 
 ## Highlights
 
-- Training and inference in one binary: `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `rl` (GRPO)
+- Training and inference in one binary: `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `rl` (GRPO), `bench-ctx` (long-context bench)
+- Long context (≥4k): GQA-fused online-softmax decode attention (default), optional Q8 KV cache (`--kvCache=q8`, 3.4× smaller KV, slower at this scale), chunked GEMM prefill (`--prefillChunk=256`), RoPE NTK/position-interpolation scaling (`--ropeScale`, `--ropeInterp`, `--ctxSize` override on load). Numbers + honest limits: [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md#long-context-4k-gqa-fused-decode-q8-kv-chunked-prefill-rope-scaling)
 - AVX-512 kernels with runtime dispatch, parallel Muon, GQA-fused attention
 - GRPO: group sampling, group-relative advantages, PPO-clipped objective, KL penalty to a frozen reference, pluggable verifiable rewards (format / exact / contains / tool)
 - Benchmarks and honest negative results in [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md)

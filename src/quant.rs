@@ -15,7 +15,7 @@
 // ============================================================================
 
 use crate::kernels::*;
-use crate::model::{GPT, ModelConfig};
+use crate::model::{build_rope_tables, fused_attn_enabled, fused_decode_attn_f32, legacy_decode_attn_f32, GPT, ModelConfig};
 use serde::{Deserialize, Serialize};
 use std::fs;
 
@@ -306,7 +306,12 @@ impl QuantizedModel {
         }
 
         let mut qm = Self {
-            version: if bits == 4 { "4.1-gpt-q4".to_string() } else { "4.1-gpt-q8".to_string() },
+            version: match (bits == 4, c.rope_is_default()) {
+                (true, true) => "4.1-gpt-q4".to_string(),
+                (false, true) => "4.1-gpt-q8".to_string(),
+                (true, false) => "4.2-gpt-q4".to_string(),
+                (false, false) => "4.2-gpt-q8".to_string(),
+            },
             bits,
             cfg: c.clone(),
             wte,
@@ -322,22 +327,58 @@ impl QuantizedModel {
     }
 
     fn build_rope(&mut self) {
-        let hd = self.cfg.head_dim();
-        let half = hd / 2;
-        self.rope_cos = vec![0.0f32; self.cfg.block_size * half];
-        self.rope_sin = vec![0.0f32; self.cfg.block_size * half];
-        for pos in 0..self.cfg.block_size {
-            let off = pos * half;
-            for i in 0..half {
-                let theta = (pos as f32) / (10000.0f32).powf(2.0 * i as f32 / hd as f32);
-                self.rope_cos[off + i] = theta.cos();
-                self.rope_sin[off + i] = theta.sin();
-            }
-        }
+        let (cos, sin) = build_rope_tables(&self.cfg);
+        self.rope_cos = cos;
+        self.rope_sin = sin;
+    }
+
+    /// Override context length / RoPE scaling after load (see GPT::set_context).
+    pub fn set_context(&mut self, block_size: usize, rope_scale: Option<f32>, rope_interp: Option<bool>) {
+        if block_size > 0 { self.cfg.block_size = block_size; }
+        if let Some(v) = rope_scale { self.cfg.rope_scale = v; }
+        if let Some(v) = rope_interp { self.cfg.rope_interp = v; }
+        self.cfg.validate();
+        self.build_rope();
     }
 
     pub fn save(&self, fp: &str) {
-        let bytes = bincode::serialize(self).unwrap();
+        // Default RoPE: write exact 4.1 wire format (cfg without rope fields)
+        // so older builds can read it; non-default RoPE writes 4.2.
+        #[derive(Serialize)]
+        struct LegacyCfgV41 {
+            vocab_size: usize, n_embd: usize, n_head: usize, n_kv_head: usize, n_layer: usize,
+            block_size: usize, n_experts: usize, top_k: usize, inner_dim: usize,
+            use_rmsnorm_gamma: bool, use_qk_norm: bool, tie_weights: bool, router_grad: bool,
+            aux_loss_weight: f32, z_loss_weight: f32, eps_norm: f32, mlp_act: String,
+            moe_aux_free: bool, logit_cap: f32, canon_k: usize, attn_gate: u8,
+            use_embed_norm: bool, mtp_weight: f32,
+        }
+        #[derive(Serialize)]
+        struct LegacyQuantV41<'a> {
+            version: &'a str, bits: u8, cfg: LegacyCfgV41, wte: &'a QMat,
+            embed_norm_gamma: &'a Option<Vec<f32>>, ln_f_gamma: &'a Option<Vec<f32>>,
+            lm_head: &'a Option<QMat>, layers: &'a Vec<QLayer>,
+        }
+        let bytes = if self.cfg.rope_is_default() {
+            let c = &self.cfg;
+            let lq = LegacyQuantV41 {
+                version: &self.version, bits: self.bits,
+                cfg: LegacyCfgV41 {
+                    vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
+                    n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
+                    inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
+                    tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
+                    z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
+                    moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap, canon_k: c.canon_k,
+                    attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm, mtp_weight: c.mtp_weight,
+                },
+                wte: &self.wte, embed_norm_gamma: &self.embed_norm_gamma,
+                ln_f_gamma: &self.ln_f_gamma, lm_head: &self.lm_head, layers: &self.layers,
+            };
+            bincode::serialize(&lq).unwrap()
+        } else {
+            bincode::serialize(self).unwrap()
+        };
         fs::write(fp, &bytes).unwrap();
         println!(
             "Saved quantized model to {} ({}, {:.2} KB = {:.3} MB)",
@@ -350,7 +391,7 @@ impl QuantizedModel {
     pub fn try_load(fp: &str) -> Option<Self> {
         let bytes = fs::read(fp).ok()?;
         if let Ok(mut qm) = bincode::deserialize::<QuantizedModel>(&bytes) {
-            if qm.version == "4.1-gpt-q8" || qm.version == "4.1-gpt-q4" {
+            if qm.version == "4.2-gpt-q8" || qm.version == "4.2-gpt-q4" {
                 qm.build_rope();
                 println!(
                     "Loaded quantized model {} ({}, {:.2} KB = {:.3} MB)",
@@ -362,6 +403,46 @@ impl QuantizedModel {
             }
         }
 
+        // Legacy 4.1-gpt-q8/q4 (cfg before rope_scale/rope_interp): migrate.
+        #[derive(Deserialize)]
+        struct LegacyCfgV41 {
+            vocab_size: usize, n_embd: usize, n_head: usize, n_kv_head: usize, n_layer: usize,
+            block_size: usize, n_experts: usize, top_k: usize, inner_dim: usize,
+            use_rmsnorm_gamma: bool, use_qk_norm: bool, tie_weights: bool, router_grad: bool,
+            aux_loss_weight: f32, z_loss_weight: f32, eps_norm: f32, mlp_act: String,
+            moe_aux_free: bool, logit_cap: f32, canon_k: usize, attn_gate: u8,
+            use_embed_norm: bool, mtp_weight: f32,
+        }
+        #[derive(Deserialize)]
+        struct LegacyQuantV41 {
+            version: String, bits: u8, cfg: LegacyCfgV41, wte: QMat,
+            embed_norm_gamma: Option<Vec<f32>>, ln_f_gamma: Option<Vec<f32>>,
+            lm_head: Option<QMat>, layers: Vec<QLayer>,
+        }
+        if let Ok(lq) = bincode::deserialize::<LegacyQuantV41>(&bytes) {
+            if lq.version == "4.1-gpt-q8" || lq.version == "4.1-gpt-q4" {
+                let c = &lq.cfg;
+                let cfg = ModelConfig {
+                    vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
+                    n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
+                    inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
+                    tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
+                    z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
+                    moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap, canon_k: c.canon_k,
+                    attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm, mtp_weight: c.mtp_weight,
+                    rope_scale: 1.0, rope_interp: false,
+                };
+                let mut qm = QuantizedModel {
+                    version: lq.version, bits: lq.bits, cfg, wte: lq.wte,
+                    embed_norm_gamma: lq.embed_norm_gamma, ln_f_gamma: lq.ln_f_gamma,
+                    lm_head: lq.lm_head, layers: lq.layers, rope_cos: Vec::new(), rope_sin: Vec::new(),
+                };
+                qm.build_rope();
+                println!("Loaded quantized model {} ({}, migrated, {:.2} KB = {:.3} MB)",
+                    fp, qm.version, bytes.len() as f64 / 1024.0, bytes.len() as f64 / 1_048_576.0);
+                return Some(qm);
+            }
+        }
         // Legacy 4.0-gpt-q8/q4 (pre-removal wire format): migrate if U-Net
         // skip / value+x0 residuals / sliding-window were off, else reject.
         #[derive(Deserialize)]
@@ -415,7 +496,7 @@ impl QuantizedModel {
                     z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
                     moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
                     canon_k: c.canon_k, attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm,
-                    mtp_weight: c.mtp_weight,
+                    mtp_weight: c.mtp_weight, rope_scale: 1.0, rope_interp: false,
                 };
                 let layers = lq.layers.into_iter().map(|l| QLayer {
                     ln1_gamma: l.ln1_gamma, wq: l.wq, wk: l.wk, wv: l.wv, wo: l.wo,
@@ -478,7 +559,7 @@ impl QuantizedModel {
             tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
             z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act,
             moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
-            canon_k: 0, attn_gate: 0, use_embed_norm: false, mtp_weight: 0.0,
+            canon_k: 0, attn_gate: 0, use_embed_norm: false, mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
         };
         let layers = lq.layers.into_iter().map(|l| QLayer {
             ln1_gamma: l.ln1_gamma, wq: l.wq, wk: l.wk, wv: l.wv, wo: l.wo,
@@ -529,7 +610,6 @@ impl QuantizedModel {
         let nh = c.n_head;
         let nkvh = c.n_kv_head;
         let hd = c.head_dim();
-        let grp = c.group_size();
         let inner = c.inner_dim;
         let ns = c.n_sparse();
         let top_k = c.top_k;
@@ -575,33 +655,14 @@ impl QuantizedModel {
             kv_cache.k[li][pos * kv..(pos + 1) * kv].copy_from_slice(&ws.k[..kv]);
             kv_cache.v[li][pos * kv..(pos + 1) * kv].copy_from_slice(&ws.v[..kv]);
 
-            let kc = &kv_cache.k[li];
-            let vc = &kv_cache.v[li];
-            let tk_start = 0;
             let num_k = seq_len_now;
-            ws.attn[..d].fill(0.0);
-            for h in 0..nh {
-                let kvh = (h / grp) * hd;
-                let qt = &ws.q[h * hd..(h + 1) * hd];
-                let mut mx = f32::NEG_INFINITY;
-                for tk in 0..num_k {
-                    let kpos = tk_start + tk;
-                    let sc = vec_dot(qt, &kc[kpos * kv + kvh..kpos * kv + kvh + hd]) * attn_scale;
-                    ws.scores[tk] = sc;
-                    if sc > mx { mx = sc; }
-                }
-                let mut sum_e = 0.0f32;
-                for tk in 0..num_k {
-                    let e = fast_exp_scalar(ws.scores[tk] - mx);
-                    ws.exps[tk] = e;
-                    sum_e += e;
-                }
-                let inv_s = 1.0 / sum_e;
-                let ao = &mut ws.attn[h * hd..(h + 1) * hd];
-                for tk in 0..num_k {
-                    let kpos = tk_start + tk;
-                    vec_axpy(ao, ws.exps[tk] * inv_s, &vc[kpos * kv + kvh..kpos * kv + kvh + hd]);
-                }
+            if fused_attn_enabled() && c.group_size() <= 64 {
+                fused_decode_attn_f32(&ws.q[..d], &kv_cache.k[li], &kv_cache.v[li], kv,
+                                      nh, nkvh, hd, num_k, attn_scale, &mut ws.attn[..d]);
+            } else {
+                legacy_decode_attn_f32(&ws.q[..d], &kv_cache.k[li], &kv_cache.v[li], kv,
+                                       nh, nkvh, hd, num_k, attn_scale,
+                                       &mut ws.scores, &mut ws.exps, &mut ws.attn[..d]);
             }
             if let (Some(gw), Some(gb)) = (&l.attn_gate_w, &l.attn_gate_b) {
                 let gdim = if attn_gate_mode == 1 { nh } else { d };

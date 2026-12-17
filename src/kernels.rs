@@ -1458,6 +1458,121 @@ unsafe fn vec_axpy_avx512(dst: *mut f32, a: f32, src: *const f32, n: usize) {
     while i<n { *dst.add(i)+=a**src.add(i); i+=1; }
 }
 
+
+// ---- head-dim-specialised ops for decode attention (hd=24: 16+8, no scalar tail) ----
+#[inline]
+pub fn vec_dot_hd(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if a.len() == 24 && simd_tier() == SimdTier::Avx512F {
+        return unsafe { vec_dot24_avx512(a.as_ptr(), b.as_ptr()) };
+    }
+    vec_dot(a, b)
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn vec_dot24_avx512(a: *const f32, b: *const f32) -> f32 {
+    use std::arch::x86_64::*;
+    let s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a), _mm512_loadu_ps(b), _mm512_setzero_ps());
+    let s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a.add(16)), _mm256_loadu_ps(b.add(16)), _mm256_setzero_ps());
+    hsum512(s0) + hsum256(s1)
+}
+#[inline]
+pub fn vec_axpy_hd(dst: &mut [f32], a: f32, src: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if dst.len() == 24 && simd_tier() == SimdTier::Avx512F {
+        unsafe { vec_axpy24_avx512(dst.as_mut_ptr(), a, src.as_ptr()) };
+        return;
+    }
+    vec_axpy(dst, a, src)
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn vec_axpy24_avx512(dst: *mut f32, a: f32, src: *const f32) {
+    use std::arch::x86_64::*;
+    let va = _mm512_set1_ps(a);
+    _mm512_storeu_ps(dst, _mm512_fmadd_ps(va, _mm512_loadu_ps(src), _mm512_loadu_ps(dst)));
+    let va8 = _mm256_set1_ps(a);
+    _mm256_storeu_ps(dst.add(16), _mm256_fmadd_ps(va8, _mm256_loadu_ps(src.add(16)), _mm256_loadu_ps(dst.add(16))));
+}
+#[inline]
+pub fn vec_scale_hd(dst: &mut [f32], a: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if dst.len() == 24 && simd_tier() == SimdTier::Avx512F {
+        unsafe { vec_scale24_avx512(dst.as_mut_ptr(), a) };
+        return;
+    }
+    for v in dst.iter_mut() { *v *= a; }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn vec_scale24_avx512(p: *mut f32, a: f32) {
+    use std::arch::x86_64::*;
+    _mm512_storeu_ps(p, _mm512_mul_ps(_mm512_set1_ps(a), _mm512_loadu_ps(p)));
+    _mm256_storeu_ps(p.add(16), _mm256_mul_ps(_mm256_set1_ps(a), _mm256_loadu_ps(p.add(16))));
+}
+
+// ---- Q8 KV-cache kernels: dequantise i8 on the fly (AVX-512F pmovsxbd) ----
+/// dot(q, dequant(k_i8)) without materialising k; caller multiplies by scale.
+#[inline]
+pub fn vec_dot_q8(q: &[f32], k: &[i8]) -> f32 {
+    debug_assert_eq!(q.len(), k.len());
+    #[cfg(target_arch = "x86_64")]
+    if simd_tier() == SimdTier::Avx512F && q.len() >= 16 {
+        return unsafe { vec_dot_q8_avx512(q.as_ptr(), k.as_ptr(), q.len()) };
+    }
+    q.iter().zip(k.iter()).map(|(&a, &b)| a * b as f32).sum()
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn vec_dot_q8_avx512(q: *const f32, k: *const i8, n: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut s0 = _mm512_setzero_ps();
+    let mut i = 0;
+    while i + 16 <= n {
+        let ki = _mm512_cvtepi8_epi32(_mm_loadu_si128(k.add(i) as *const __m128i));
+        s0 = _mm512_fmadd_ps(_mm512_loadu_ps(q.add(i)), _mm512_cvtepi32_ps(ki), s0);
+        i += 16;
+    }
+    let mut sum = hsum512(s0);
+    if i + 8 <= n {
+        let ki = _mm256_cvtepi8_epi32(_mm_loadl_epi64(k.add(i) as *const __m128i));
+        sum += hsum256(_mm256_fmadd_ps(_mm256_loadu_ps(q.add(i)), _mm256_cvtepi32_ps(ki), _mm256_setzero_ps()));
+        i += 8;
+    }
+    while i < n { sum += *q.add(i) * *k.add(i) as f32; i += 1; }
+    sum
+}
+/// dst += a * dequant(v_i8); fold the per-head scale into `a`.
+#[inline]
+pub fn vec_axpy_q8(dst: &mut [f32], a: f32, v: &[i8]) {
+    debug_assert_eq!(dst.len(), v.len());
+    #[cfg(target_arch = "x86_64")]
+    if simd_tier() == SimdTier::Avx512F && dst.len() >= 16 {
+        unsafe { vec_axpy_q8_avx512(dst.as_mut_ptr(), a, v.as_ptr(), dst.len()) };
+        return;
+    }
+    for (d, &s) in dst.iter_mut().zip(v.iter()) { *d += a * s as f32; }
+}
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn vec_axpy_q8_avx512(dst: *mut f32, a: f32, v: *const i8, n: usize) {
+    use std::arch::x86_64::*;
+    let va = _mm512_set1_ps(a);
+    let mut i = 0;
+    while i + 16 <= n {
+        let vi = _mm512_cvtepi8_epi32(_mm_loadu_si128(v.add(i) as *const __m128i));
+        _mm512_storeu_ps(dst.add(i), _mm512_fmadd_ps(va, _mm512_cvtepi32_ps(vi), _mm512_loadu_ps(dst.add(i))));
+        i += 16;
+    }
+    if i + 8 <= n {
+        let vi = _mm256_cvtepi8_epi32(_mm_loadl_epi64(v.add(i) as *const __m128i));
+        _mm256_storeu_ps(dst.add(i), _mm256_fmadd_ps(_mm256_set1_ps(a), _mm256_cvtepi32_ps(vi), _mm256_loadu_ps(dst.add(i))));
+        i += 8;
+    }
+    while i < n { *dst.add(i) += a * *v.add(i) as f32; i += 1; }
+}
+
 #[inline]
 pub fn vec_add_inplace(dst: &mut [f32], src: &[f32]) {
     debug_assert_eq!(dst.len(), src.len());

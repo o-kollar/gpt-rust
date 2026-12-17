@@ -297,7 +297,7 @@ $BIN inference \
 - **Periodic saves:** add `--saveEvery=500` to emit `my_v4_step500.bin`, `my_v4_step1000.bin`, etc.
 - **Control verbosity:** `--logEvery=50` (training log interval), `--evalEvery=200` (`0` = auto ~5 evals during training + final).
 - **Disable final save** (for quick experiments): `--saveOnComplete=false`.
-- **Backward compatibility:** `eval`, `inference`, and `quantize` load `v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `3.0-gpt-q8|q4`, `4.0-gpt`, `4.0-gpt-q8|q4` (only if removed features were off), and current `4.1-gpt` / `4.1-gpt-q8|q4`.
+- **Backward compatibility:** `eval`, `inference`, and `quantize` load `v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `3.0-gpt-q8|q4`, `4.0-gpt`, `4.0-gpt-q8|q4` (only if removed features were off), `4.1-gpt` / `4.1-gpt-q8|q4` (default RoPE; still the save format then), and `4.2-gpt` / `4.2-gpt-q8|q4` (non-default `--ropeScale`/`--ropeInterp`).
 - **Resume training** from an existing FP32 checkpoint: pass `--loadCheckpoint=my_v4_step500.bin` alongside your `train` command.
 
 ---
@@ -314,6 +314,7 @@ All flags use **`--key=value`** syntax (with an `=` sign — do not use spaces).
 | `eval` | Evaluate `val_ce`, `ppl`, `bpb` on a held-out split (FP32 / Q8 / Q4) |
 | `quantize` | Convert an FP32 checkpoint to standalone Q8 or Q4 |
 | `inference` | Fast KV-cache text generation (FP32 / Q8 / Q4) |
+| `bench-ctx` | Long-context bench: prefill/decode tok/s at ctx 512–4096, Q8-KV drift (`--kvCache=both`), CE by position bucket (`--benchEval=true`) |
 
 ### Model Architecture
 | Flag | Default | Description |
@@ -373,6 +374,26 @@ All flags use **`--key=value`** syntax (with an `=` sign — do not use spaces).
 | `--seed` | random | Fixed RNG seed for reproducible runs |
 | `--threads` | `0` | Rayon thread count (`0` = auto) |
 
+### Long Context
+| Flag | Default | Description |
+|---|---|---|
+| `--kvCache` | `f32` | KV-cache storage for FP32 checkpoints: `f32`, `q8` (per-token/head scales, 3.4× smaller KV, slower at embd96/4k — memory opt-in), `both` (bench-ctx drift mode). Quantized-weight models always use f32 KV |
+| `--fusedAttn` | `true` | GQA-fused online-softmax decode attention; `false` (or env `GPT_FUSED_ATTN=0`) restores the legacy per-Q-head loop for A/B |
+| `--prefillChunk` | `256` | Chunked-prefill chunk size in tokens (`1` = decode-step prefill; canon-conv models always decode-prefill). Env `GPT_PREFILL_GEMM=0` disables GEMM-form prefill attention |
+| `--ropeScale` | `1.0` | RoPE context-extension factor: NTK-aware theta scaling `10000·s^(hd/(hd−2))` |
+| `--ropeInterp` | `false` | With `--ropeScale=s`: position interpolation (`pos/s`) instead of NTK |
+| `--ctxSize` | `0` | Override checkpoint `block_size` on load (`0` = keep); combine with `--ropeScale` to extend a short-context checkpoint, e.g. `--ctxSize=4096 --ropeScale=8` |
+| `--benchEval` | `false` | `bench-ctx` only: report CE/ppl by position bucket instead of decode tok/s |
+| `--benchTokens` | `0` | `bench-ctx --benchEval` position count (`0` = block_size) |
+
+Example — extend a block512 checkpoint to 4k and bench it:
+```bash
+$BIN bench-ctx --loadCheckpoint=model512.bin --tokenizer=tok.json --trainingFile=data.txt --ctxSize=4096 --ropeScale=8
+$BIN bench-ctx --loadCheckpoint=model4k.bin --tokenizer=tok.json --trainingFile=data.txt --kvCache=both
+$BIN inference --loadCheckpoint=model512.bin --tokenizer=tok.json --ctxSize=4096 --ropeScale=8 --kvCache=q8 --prompt="..."
+```
+Measured numbers and 1M-context limits: see OPTIMIZATION-RL.md.
+
 ### Data, I/O, Quantization & Sampling
 | Flag | Default | Description |
 |---|---|---|
@@ -429,4 +450,4 @@ GPT_SIMD=avx2   cargo test --release
 GPT_SIMD=scalar cargo test --release
 ```
 
-All 11 tests (SIMD GEMMs, Q8/Q4 quantization kernels, BPE exactness, v1–v4 gradient checks, and KV-cache parity) match across all three tiers.
+All 17 tests (SIMD GEMMs, Q8/Q4 quantization kernels, BPE exactness, v1–v4 gradient checks, KV-cache parity, fused-vs-legacy + Q8-KV decode, chunked-prefill parity, RoPE scaling tables) pass.

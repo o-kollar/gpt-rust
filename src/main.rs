@@ -30,7 +30,7 @@ mod rl;
 mod tokenizer;
 
 use kernels::{fast_exp_scalar, print_profile, simd_name, vec_max};
-use model::{compute_inner_dim, AdamW, KvCache, ModelConfig, Workspace, GPT};
+use model::{compute_inner_dim, kv_cache_bytes, AdamW, KvCache, KvCacheKind, ModelConfig, Workspace, GPT};
 use quant::{QKvCache, QWorkspace, QuantizedModel};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -69,6 +69,14 @@ struct Config {
     logit_cap: f32,
     canon_k: usize,
     attn_gate: u8,
+    rope_scale: f32,
+    rope_interp: bool,
+    kv_cache: String, // "f32" | "q8" | "both" (both = bench-ctx drift mode)
+    fused_attn: bool,
+    ctx_size: usize, // 0 = checkpoint block_size; else override on load
+    prefill_chunk: usize,
+    bench_eval: bool,
+    bench_tokens: usize,
     use_embed_norm: bool,
     mtp_weight: f32,
     // Training
@@ -143,6 +151,14 @@ impl Config {
             logit_cap: 0.0,
             canon_k: 0,
             attn_gate: 0,
+            rope_scale: 1.0,
+            rope_interp: false,
+            kv_cache: "f32".to_string(),
+            fused_attn: true,
+            ctx_size: 0,
+            prefill_chunk: 256,
+            bench_eval: false,
+            bench_tokens: 0,
             use_embed_norm: true, // default: helps prose (-0.097) and structured (-0.006)
             mtp_weight: 0.2, // default: training-only, zero inference cost
             num_steps: 1000,
@@ -237,6 +253,14 @@ impl Config {
                         }
                     }
                     "embednorm" | "embed_norm" => c.use_embed_norm = Self::parse_bool(val, c.use_embed_norm),
+                    "ropescale" | "rope_scale" => c.rope_scale = val.parse().unwrap_or(c.rope_scale),
+                    "ropeinterp" | "rope_interp" => c.rope_interp = Self::parse_bool(val, c.rope_interp),
+                    "kvcache" | "kv_cache" => c.kv_cache = val.to_lowercase(),
+                    "fusedattn" | "fused_attn" => c.fused_attn = Self::parse_bool(val, c.fused_attn),
+                    "ctxsize" | "ctx_size" => c.ctx_size = val.parse().unwrap_or(c.ctx_size),
+                    "prefillchunk" | "prefill_chunk" => c.prefill_chunk = val.parse().unwrap_or(c.prefill_chunk),
+                    "bencheval" | "bench_eval" => c.bench_eval = Self::parse_bool(val, c.bench_eval),
+                    "benchtokens" | "bench_tokens" => c.bench_tokens = val.parse().unwrap_or(c.bench_tokens),
                     "mtpweight" | "mtp_weight" | "mtp" => c.mtp_weight = val.parse().unwrap_or(c.mtp_weight),
                     "gradaccum" | "grad_accum" => c.grad_accum = val.parse().unwrap_or(c.grad_accum).max(1),
                     "decayfrac" | "decay_frac" => c.decay_frac = val.parse().unwrap_or(c.decay_frac),
@@ -572,7 +596,8 @@ fn run_train(config: &Config) {
     let (mut gpt, mut opt, start_step) = if !config.load_checkpoint.is_empty()
         && Path::new(&config.load_checkpoint).exists()
     {
-        let (m, mut o, s) = GPT::load_checkpoint_file(&config.load_checkpoint, config.smart_init);
+        let (mut m, mut o, s) = GPT::load_checkpoint_file(&config.load_checkpoint, config.smart_init);
+        apply_ctx_overrides(&mut m, config);
         o.lr = config.learning_rate;
         o.beta1 = config.beta1;
         o.beta2 = config.beta2;
@@ -604,6 +629,8 @@ fn run_train(config: &Config) {
             attn_gate: config.attn_gate,
             use_embed_norm: config.use_embed_norm,
             mtp_weight: config.mtp_weight,
+            rope_scale: config.rope_scale,
+            rope_interp: config.rope_interp,
         };
         let m = GPT::new(cfg, config.smart_init, &mut rng);
         let o = AdamW::new(m.layout.total, config.learning_rate, config.beta1, config.beta2, config.weight_decay);
@@ -1001,7 +1028,10 @@ fn run_eval(config: &Config) {
     let text = fs::read_to_string(&config.training_file).expect("Failed to read training file");
     let tokenizer = BpeTokenizer::load(&config.tokenizer_path);
     let data = build_dataset(&text, tokenizer, config.val_split, config.stream_mode);
-    if let Some(qm) = QuantizedModel::try_load(&config.load_checkpoint) {
+    if let Some(mut qm) = QuantizedModel::try_load(&config.load_checkpoint) {
+        qm.set_context(config.ctx_size,
+                       if config.rope_scale != 1.0 { Some(config.rope_scale) } else { None },
+                       if config.rope_interp { Some(true) } else { None });
         let t0 = Instant::now();
         let (vce, vbpb, vtok) = eval_quant_model(&qm, &data.val_docs, &data.stream_val, config.stream_mode, data.val_bytes);
         let dt = t0.elapsed().as_secs_f64();
@@ -1011,7 +1041,8 @@ fn run_eval(config: &Config) {
         );
         return;
     }
-    let (gpt, _opt, step) = GPT::load_checkpoint_file(&config.load_checkpoint, false);
+    let (mut gpt, _opt, step) = GPT::load_checkpoint_file(&config.load_checkpoint, false);
+    apply_ctx_overrides(&mut gpt, config);
     let mut ws = Workspace::new(&gpt.cfg);
     let t0 = Instant::now();
     let (vce, vbpb, vtok) = eval_model(
@@ -1116,7 +1147,7 @@ fn generate_samples(
         vec![]
     };
 
-    let mut kv = KvCache::new(&gpt.cfg);
+    let mut kv = make_kv_cache(gpt, config);
     let t0 = Instant::now();
     let mut total_gen_toks = 0usize;
 
@@ -1127,17 +1158,12 @@ fn generate_samples(
             vec![tokenizer.bos_id]
         };
 
-        // Prefill prompt / BOS into KV-cache
+        // Prefill prompt / BOS into KV-cache (chunked; see --prefillChunk)
         kv.clear();
         let bs = gpt.cfg.block_size;
         let start_prefill = tokens.len().saturating_sub(bs);
-        let mut last_logits_tok = 0usize;
-        for (p, &tok) in tokens[start_prefill..].iter().enumerate() {
-            let logits = gpt.decode_step(tok, p, &mut kv, ws);
-            if p + 1 == tokens.len() - start_prefill {
-                last_logits_tok = sample_token(logits, config.temperature, config.sample_top_k, config.top_p, rng);
-            }
-        }
+        let logits = gpt.prefill(&tokens[start_prefill..], 0, &mut kv, ws);
+        let last_logits_tok = sample_token(logits, config.temperature, config.sample_top_k, config.top_p, rng);
 
         for step in 0..gen_length {
             let next_tok = if step == 0 {
@@ -1148,15 +1174,13 @@ fn generate_samples(
                 let logits = if pos < bs {
                     gpt.decode_step(last_t, pos, &mut kv, ws)
                 } else {
-                    // Sliding window re-prefill if generating past block_size
+                    // Sliding window re-prefill if generating past block_size:
+                    // prefill last bs-1 tokens, then decode the final one.
                     kv.clear();
-                    let wstart = tokens.len() - bs;
-                    let mut out_pos = 0;
-                    for (wp, &wt) in tokens[wstart..].iter().enumerate() {
-                        let _ = gpt.decode_step(wt, wp, &mut kv, ws);
-                        out_pos = wp;
+                    if bs >= 2 {
+                        let wstart = tokens.len() - bs;
+                        let _ = gpt.prefill(&tokens[wstart..tokens.len() - 1], 0, &mut kv, ws);
                     }
-                    let _ = out_pos;
                     gpt.decode_step(last_t, bs - 1, &mut kv, ws)
                 };
                 sample_token(logits, config.temperature, config.sample_top_k, config.top_p, rng)
@@ -1180,10 +1204,12 @@ fn generate_samples(
 
     let dt = t0.elapsed().as_secs_f64();
     println!(
-        "[Generated {} tokens in {:.4}s ({:.0} tok/s, KV-cache)]",
+        "[Generated {} tokens in {:.4}s ({:.0} tok/s, KV-cache kv={} fused={})]",
         total_gen_toks,
         dt,
-        total_gen_toks as f64 / dt.max(1e-9)
+        total_gen_toks as f64 / dt.max(1e-9),
+        kv.kind.name(),
+        kv.fused
     );
 }
 
@@ -1209,7 +1235,13 @@ fn run_inference(config: &Config) {
         Some(s) => StdRng::seed_from_u64(s),
         None => StdRng::from_entropy(),
     };
-    if let Some(qm) = QuantizedModel::try_load(&config.load_checkpoint) {
+    if let Some(mut qm) = QuantizedModel::try_load(&config.load_checkpoint) {
+        qm.set_context(config.ctx_size,
+                       if config.rope_scale != 1.0 { Some(config.rope_scale) } else { None },
+                       if config.rope_interp { Some(true) } else { None });
+        if config.kv_cache == "q8" {
+            println!("Note: --kvCache=q8 applies to f32 checkpoints; quantized-model KV cache is f32.");
+        }
         println!(
             "Temperature: {} | top_k: {} | top_p: {} | Q{} quantized",
             config.temperature, config.sample_top_k, config.top_p, qm.bits
@@ -1222,7 +1254,8 @@ fn run_inference(config: &Config) {
         generate_samples_q(&qm, &tokenizer, config, &mut rng);
         return;
     }
-    let (gpt, _opt, _step) = GPT::load_checkpoint_file(&config.load_checkpoint, false);
+    let (mut gpt, _opt, _step) = GPT::load_checkpoint_file(&config.load_checkpoint, false);
+    apply_ctx_overrides(&mut gpt, config);
     let mut ws = Workspace::new(&gpt.cfg);
 
     println!(
@@ -1235,6 +1268,198 @@ fn run_inference(config: &Config) {
         println!("\n--- inference (unconditional generation) ---");
     }
     generate_samples(&gpt, &tokenizer, config, &mut ws, &mut rng);
+}
+
+
+/// Apply --ctxSize/--ropeScale/--ropeInterp overrides to a loaded model.
+/// Only non-default flag values override the checkpoint config.
+fn apply_ctx_overrides(gpt: &mut GPT, config: &Config) {
+    let scale = if config.rope_scale != 1.0 { Some(config.rope_scale) } else { None };
+    let interp = if config.rope_interp { Some(true) } else { None };
+    if config.ctx_size > 0 || scale.is_some() || interp.is_some() {
+        gpt.set_context(config.ctx_size, scale, interp);
+        println!("Context override: block_size={} rope_scale={} rope_interp={} theta={:.1}",
+                 gpt.cfg.block_size, gpt.cfg.rope_scale, gpt.cfg.rope_interp, gpt.cfg.rope_theta());
+    }
+}
+
+fn make_kv_cache(gpt: &GPT, config: &Config) -> KvCache {
+    let mut kv = KvCache::new_with(&gpt.cfg, KvCacheKind::parse(&config.kv_cache));
+    kv.fused = config.fused_attn && model::fused_attn_enabled();
+    kv.prefill_chunk = config.prefill_chunk;
+    kv
+}
+
+fn argmax(logits: &[f32]) -> usize {
+    let mut best = 0usize;
+    for i in 1..logits.len() { if logits[i] > logits[best] { best = i; } }
+    best
+}
+
+/// Token stream for bench-ctx: tokenized training file (line docs joined with
+/// EOS, like --stream) if it exists, else a deterministic LCG over vocab.
+fn bench_token_stream(config: &Config, vocab: usize, need: usize) -> Vec<usize> {
+    if Path::new(&config.training_file).exists() && Path::new(&config.tokenizer_path).exists() {
+        let text = fs::read_to_string(&config.training_file).expect("bench-ctx: read training file");
+        let tok = BpeTokenizer::load(&config.tokenizer_path);
+        let mut out = Vec::with_capacity(need + 1024);
+        for line in text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+            out.push(tok.bos_id);
+            out.extend(tok.encode(line));
+            out.push(tok.eos_id);
+            if out.len() >= need { break; }
+        }
+        if out.len() >= need { out.truncate(need); return out; }
+        // Repeat to reach `need` (repeated-text perplexity / decode prompt).
+        let base = out.clone();
+        while out.len() < need { out.extend_from_slice(&base); }
+        out.truncate(need);
+        return out;
+    }
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    (0..need).map(|_| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 33) as usize) % vocab
+    }).collect()
+}
+
+// ============================================================================
+// COMMAND: bench-ctx — long-context decode/prefill bench + Q8 drift + CE buckets
+//   Method: for each ctx in {512,1024,2048,4096} <= block_size, prefill
+//   ctx-128 prompt tokens (timed separately), then greedy-decode 128 tokens
+//   at positions ctx-128..ctx-1 (steady-state decode near full context).
+//   --kvCache=both adds an f32-vs-q8 lockstep drift run at max ctx.
+//   --benchEval=true instead reports CE/ppl by position bucket over a long
+//   token stream (RoPE extrapolation check).
+// ============================================================================
+fn run_bench_ctx(config: &Config) {
+    if config.load_checkpoint.is_empty() {
+        eprintln!("Error: --loadCheckpoint is required for bench-ctx.");
+        std::process::exit(1);
+    }
+    if QuantizedModel::try_load(&config.load_checkpoint).is_some() {
+        eprintln!("bench-ctx needs an f32 checkpoint (quantized-model KV is f32-only; use inference for Q8/Q4 weights).");
+        std::process::exit(1);
+    }
+    let (mut gpt, _opt, _step) = GPT::load_checkpoint_file(&config.load_checkpoint, false);
+    apply_ctx_overrides(&mut gpt, config);
+    let c = &gpt.cfg;
+    println!("bench-ctx: embd={} head={}/{} (grp={}) layer={} block={} inner={} vocab={} rope_scale={} interp={} theta={:.1}",
+             c.n_embd, c.n_head, c.n_kv_head, c.group_size(), c.n_layer, c.block_size, c.inner_dim,
+             c.vocab_size, c.rope_scale, c.rope_interp, c.rope_theta());
+    println!("KV bytes formula: f32=2*L*block*kv_dim*4={} | q8=2*L*block*kv_dim+2*L*block*n_kv_head*4={}",
+             kv_cache_bytes(c, KvCacheKind::F32), kv_cache_bytes(c, KvCacheKind::Q8));
+    let mut ws = Workspace::new(&gpt.cfg);
+    let block = gpt.cfg.block_size;
+
+    if config.bench_eval {
+        let need = if config.bench_tokens > 0 { config.bench_tokens } else { block };
+        let n = need.min(block);
+        let toks = bench_token_stream(config, gpt.cfg.vocab_size, n + 1);
+        let mut kv = make_kv_cache(&gpt, config);
+        println!("bench-eval: {} positions, kv={} fused={} (CE of next token by position bucket)",
+                 n, kv.kind.name(), kv.fused);
+        let buckets = [(0usize, 512usize), (512, 1024), (1024, 2048), (2048, 4096), (4096, usize::MAX)];
+        let mut sums = [0.0f64; 5];
+        let mut counts = [0usize; 5];
+        let t0 = Instant::now();
+        for pos in 0..n {
+            let logits = gpt.decode_step(toks[pos], pos, &mut kv, &mut ws);
+            let mx = vec_max(logits);
+            let se: f32 = logits.iter().map(|&l| fast_exp_scalar(l - mx)).sum();
+            let ce = ((se.ln() + mx) - logits[toks[pos + 1]]) as f64;
+            for (bi, &(lo, hi)) in buckets.iter().enumerate() {
+                if pos >= lo && pos < hi { sums[bi] += ce; counts[bi] += 1; }
+            }
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        for (bi, &(lo, hi)) in buckets.iter().enumerate() {
+            if counts[bi] > 0 {
+                let ce = sums[bi] / counts[bi] as f64;
+                println!("  pos {:5}..{:<5} n={:5} ce={:.4} ppl={:.2}", lo, hi.min(block), counts[bi], ce, ce.exp());
+            }
+        }
+        let tot: f64 = sums.iter().sum();
+        let cnt: usize = counts.iter().sum();
+        println!("  overall ce={:.4} ppl={:.2} | {:.0} tok/s decode-eval", tot / cnt as f64, (tot / cnt as f64).exp(), cnt as f64 / dt);
+        return;
+    }
+
+    let decode_len = 128usize.min(block / 2).max(1);
+    let stream = bench_token_stream(config, gpt.cfg.vocab_size, block + decode_len + 16);
+    // Warmup (caches/branch predictors) — not timed.
+    {
+        let mut kv = make_kv_cache(&gpt, config);
+        let _ = gpt.prefill(&stream[..64.min(block)], 0, &mut kv, &mut ws);
+    }
+    for &ctx in &[512usize, 1024, 2048, 4096] {
+        if ctx > block { continue; }
+        let prefill_len = ctx - decode_len;
+        let mut kv = make_kv_cache(&gpt, config);
+        let t0 = Instant::now();
+        let logits = gpt.prefill(&stream[..prefill_len], 0, &mut kv, &mut ws).to_vec();
+        let prefill_dt = t0.elapsed().as_secs_f64();
+        let mut next = argmax(&logits);
+        let mut gen: Vec<usize> = Vec::with_capacity(decode_len);
+        let t1 = Instant::now();
+        for i in 0..decode_len {
+            gen.push(next);
+            if i + 1 < decode_len {
+                let pos = prefill_len + i;
+                next = argmax(gpt.decode_step(next, pos, &mut kv, &mut ws));
+            }
+        }
+        let decode_dt = t1.elapsed().as_secs_f64();
+        // Note: decode loop above runs decode_len-1 decode_steps producing
+        // decode_len greedy tokens (first from prefill logits); tok/s uses steps.
+        let steps = (decode_len - 1).max(1);
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for &t in &gen { hash = (hash ^ t as u64).wrapping_mul(0x100000001b3); }
+        println!("ctx={:5} kv={} fused={} prefillChunk={} | prefill {} tok {:.3}s ({:.0} tok/s) | decode {} steps {:.3}s ({:.0} tok/s, {:.2} ms/tok) | kv_bytes={} | greedy_hash={:016x} first16={:?}",
+                 ctx, kv.kind.name(), kv.fused, kv.prefill_chunk,
+                 prefill_len, prefill_dt, prefill_len as f64 / prefill_dt.max(1e-9),
+                 steps, decode_dt, steps as f64 / decode_dt.max(1e-9),
+                 decode_dt * 1000.0 / steps as f64, kv.memory_bytes(), hash, &gen[..16.min(gen.len())]);
+    }
+
+    if config.kv_cache == "both" {
+        let ctx = block.min(4096);
+        let steps = 64usize.min(ctx / 2);
+        let prefill_len = ctx - steps;
+        let mut kv_f = KvCache::new_with(&gpt.cfg, KvCacheKind::F32);
+        kv_f.fused = config.fused_attn; kv_f.prefill_chunk = config.prefill_chunk;
+        let mut kv_q = KvCache::new_with(&gpt.cfg, KvCacheKind::Q8);
+        kv_q.fused = config.fused_attn; kv_q.prefill_chunk = config.prefill_chunk;
+        let mut ws_q = Workspace::new(&gpt.cfg);
+        let lf = gpt.prefill(&stream[..prefill_len], 0, &mut kv_f, &mut ws).to_vec();
+        let lq = gpt.prefill(&stream[..prefill_len], 0, &mut kv_q, &mut ws_q).to_vec();
+        let mut next = argmax(&lf);
+        let (mut max_d, mut sum_d, mut agree) = (0.0f32, 0.0f64, 0usize);
+        let mut pairs = 0usize;
+        let mut cmp = |a: &[f32], b: &[f32], max_d: &mut f32, sum_d: &mut f64| {
+            for (x, y) in a.iter().zip(b.iter()) {
+                let d = (x - y).abs();
+                if d > *max_d { *max_d = d; }
+                *sum_d += d as f64;
+            }
+        };
+        cmp(&lf, &lq, &mut max_d, &mut sum_d);
+        pairs += lf.len();
+        if argmax(&lf) == argmax(&lq) { agree += 1; }
+        for i in 0..steps {
+            let pos = prefill_len + i;
+            let lf = gpt.decode_step(next, pos, &mut kv_f, &mut ws).to_vec();
+            let lq = gpt.decode_step(next, pos, &mut kv_q, &mut ws_q).to_vec();
+            cmp(&lf, &lq, &mut max_d, &mut sum_d);
+            pairs += lf.len();
+            if argmax(&lf) == argmax(&lq) { agree += 1; }
+            next = argmax(&lf);
+        }
+        println!("q8-drift ctx={} steps={} (lockstep, f32-greedy tokens fed to both): max|dlogit|={:.5} mean|dlogit|={:.6} argmax_agree={}/{} | kv_bytes f32={} q8={} ({:.2}x smaller)",
+                 ctx, steps + 1, max_d, sum_d / pairs as f64, agree, steps + 1,
+                 kv_f.memory_bytes(), kv_q.memory_bytes(),
+                 kv_f.memory_bytes() as f64 / kv_q.memory_bytes() as f64);
+    }
 }
 
 
@@ -1283,6 +1508,7 @@ fn main() {
         "eval" => run_eval(&config),
         "quantize" | "quant" => run_quantize(&config),
         "inference" | "generate" | "infer" => run_inference(&config),
+        "bench-ctx" | "bench_ctx" => run_bench_ctx(&config),
         _ => {
             println!("\n{}", "=".repeat(70));
             println!("   GPT + GQA + MoE + RoPE + BPE — Ultra-Optimized Rust ({})", simd_name());
@@ -1294,6 +1520,7 @@ fn main() {
             println!("  eval              Evaluate a checkpoint (v3.0/v2.0/v1.0/Q8/Q4) on val split");
             println!("  quantize          Export compact standalone Q8/Q4 deployment checkpoint");
             println!("  inference         Generate text from a checkpoint (O(T) KV-cache)");
+            println!("  bench-ctx         Long-context bench: prefill/decode tok/s at ctx 512..4096, Q8 drift (--kvCache=both), CE buckets (--benchEval=true)");
             println!("  rl                GRPO-lite RL fine-tune from SFT checkpoint (--reward=format|exact|contains|numeric --rlGroup=8 --rlEpochs=2 --rlClip=0.2 --rlKl=0.01 --rlTemp=0.9 --rlEvalFile=heldout.txt)\n");
             println!("Key Options:");
             println!("  Model:      --n_embd=16 --n_head=4 --n_kv_head=2 --n_layer=1 --blockSize=16");
@@ -1310,6 +1537,8 @@ fn main() {
             println!("  Eval/Data:  --trainingFile=input.txt --valSplit=0.05 --evalEvery=0 --seed=42");
             println!("  Tokenizer:  --tokenizerPath=./tokenizer.json --vocabSize=512");
             println!("  Inference:  --temperature=0.5 --sampleTopK=0 --topP=1.0 --numSamples=20 --genLength=0 --prompt=\"\"");
+            println!("  Long ctx:   --kvCache=f32|q8|both --fusedAttn=true|false (env GPT_FUSED_ATTN=0) --prefillChunk=256 (1=decode-only)");
+            println!("              --ropeScale=1.0 (NTK-aware theta scaling) --ropeInterp=false (position interpolation) --ctxSize=0 (override block_size on load)");
             println!("  Checkpoint: --savePath=./gpt_checkpoint.bin --saveEvery=0 --loadCheckpoint=");
             println!("  Logging:    --logEvery=1");
 
