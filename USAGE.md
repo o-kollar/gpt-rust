@@ -1,0 +1,442 @@
+# `gpt-rust` v4 — Usage Guide
+
+A practical, step-by-step guide to building, running, training, evaluating, and quantizing models with `gpt-rust` v4.
+
+> For architecture ablations, multi-domain benchmarks, and SIMD internals, see **`HOWTO.md`**.
+
+---
+
+## Table of Contents
+
+1. [What's in This Package](#1-whats-in-this-package)
+2. [Requirements & Build](#2-requirements--build)
+3. [Run the Pretrained Model Right Away](#3-run-the-pretrained-model-right-away)
+4. [Train Your Own Model (End-to-End)](#4-train-your-own-model-end-to-end)
+5. [Recommended Presets](#5-recommended-presets)
+6. [Quantize, Evaluate & Generate](#6-quantize-evaluate--generate)
+7. [Resume, Checkpoints & Logging](#7-resume-checkpoints--logging)
+8. [Complete CLI Flag Reference](#8-complete-cli-flag-reference)
+9. [Choosing the Right Flags & Common Gotchas](#9-choosing-the-right-flags--common-gotchas)
+10. [Runtime SIMD Control & Tests](#10-runtime-simd-control--tests)
+
+---
+
+## 1. What's in This Package
+
+```text
+gpt-rust-v4/
+├── USAGE.md                         # This guide
+├── HOWTO.md                         # Architecture overview, ablations & benchmarks
+├── Cargo.toml / Cargo.lock          # Rust dependencies & release config
+├── src/                             # Complete pure-Rust engine (no Python needed)
+│   ├── kernels.rs                   # AVX-512F/VNNI, AVX2+FMA & scalar kernels
+│   ├── tokenizer.rs                 # Fast BPE tokenizer trainer & encoder
+│   ├── model.rs                     # v4 transformer, MoE, Muon, loaders (v1–v4)
+│   ├── quant.rs                     # Standalone Q8_R / Q4_0 inference engine
+│   └── main.rs                      # CLI entry point
+└── models/                          # Best trained Shakespeare checkpoints
+    ├── hero_v4_moe8_gH_q8.bin       # 353 KB — Overall winner (Q8, val_ce=3.1990)
+    ├── hero_v4_moe8_gH_q4.bin       # 204 KB — Smallest (Q4, val_ce=3.2255)
+    ├── hero_v4_moe8_gH.bin          # 3.7 MB — Full FP32 (val_ce=3.2000)
+    └── t_n_s.json                   #  40 KB — 512-token BPE tokenizer for the above
+```
+
+---
+
+## 2. Requirements & Build
+
+- **Rust toolchain** (tested on `rustc` / `cargo` 1.85.1, edition 2021).
+- **CPU:** x86-64 with AVX-512F/VNNI or AVX2+FMA recommended; any architecture works via the automatic scalar fallback.
+
+```bash
+unzip gpt-rust-v4.zip
+cd gpt-rust-v4
+cargo build --release
+
+# Shortcut variable used throughout this guide
+BIN=./target/release/gpt-rust
+```
+
+Verify everything builds and passes:
+
+```bash
+cargo test --release   # Expect: 11 passed; 0 failed
+```
+
+---
+
+## 3. Run the Pretrained Model Right Away
+
+The included `models/hero_v4_moe8_gH_q8.bin` is the best overall checkpoint (`2L d=64`, MoE `1 shared + 7 sparse top-2`, Canon-A/C, per-head SDPA gate, EmbedNorm, trained with Muon + WSD on 1.1 MB Shakespeare).
+
+```bash
+# Creative continuation (recommended)
+$BIN inference \
+  --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin \
+  --tokenizer=models/t_n_s.json \
+  --prompt="The king " \
+  --numSamples=4 \
+  --genLength=64 \
+  --temp=0.75 \
+  --topP=0.9 \
+  --seed=42
+
+# Deterministic greedy decoding
+$BIN inference \
+  --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin \
+  --tokenizer=models/t_n_s.json \
+  --prompt="ROMEO:" \
+  --numSamples=1 \
+  --genLength=64 \
+  --temp=0
+
+# Unconditional samples (no prompt)
+$BIN inference \
+  --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin \
+  --tokenizer=models/t_n_s.json \
+  --numSamples=5 \
+  --genLength=80 \
+  --temp=0.8 \
+  --topP=0.95
+```
+
+Swap `hero_v4_moe8_gH_q8.bin` for `hero_v4_moe8_gH_q4.bin` (smallest, Q4) or `hero_v4_moe8_gH.bin` (FP32) — the format is auto-detected.
+
+> **Note:** Always pair a checkpoint with the **exact** tokenizer JSON used to train it (`models/t_n_s.json` for the bundled checkpoints).
+
+---
+
+## 4. Train Your Own Model (End-to-End)
+
+### Step 1 — Prepare a plain-text corpus
+
+Put your UTF-8 text in `data.txt`:
+- **Continuous text** (books, articles, plays, source code) → train with `--stream=true`.
+- **One item per line** (names, short prompts, key-value records, Q&A lines) → train with `--stream=false`.
+
+### Step 2 — Train a BPE tokenizer
+
+```bash
+$BIN train-tokenizer \
+  --trainingFile=data.txt \
+  --tokenizer=tok.json \
+  --vocabSize=512
+```
+
+Suggested `--vocabSize`:
+- Tiny dataset (< 150 KB): `256`
+- Medium dataset (150 KB – 2 MB): `256` – `512`
+- Larger dataset (> 2 MB): `512` – `2048`
+
+*(If `--tokenizer=tok.json` does not exist yet during `train`, `gpt-rust` will train one automatically — calling `train-tokenizer` explicitly keeps it reusable and predictable.)*
+
+### Step 3 — Train the model
+
+```bash
+$BIN train \
+  --trainingFile=data.txt \
+  --tokenizer=tok.json \
+  --stream=true \
+  --n_embd=64 --n_head=4 --n_kv_head=2 --n_layer=2 \
+  --blockSize=64 --batchSize=16 --numSteps=1200 --seed=42 \
+  --n_experts=8 --top_k=2 --mlpMult=2.0 --mlpAct=relu2 \
+  --valueResidual=true --x0Residual=true \
+  --moeGate=sigmoid --biasGamma=0.005 \
+  --canonConv=4 --attnGate=head --embedNorm=true \
+  --opt=muon --lr=0.008 --muonLr=0.025 \
+  --lrSchedule=wsd --decayFrac=0.25 --warmup=0.05 --wd=0.01 --zLoss=0.001 \
+  --logEvery=50 --evalEvery=200 \
+  --savePath=my_v4.bin
+```
+
+### Step 4 — Quantize for fast, tiny deployment
+
+```bash
+# Q8 (recommended): ~10× smaller than FP32, virtually zero quality loss
+$BIN quantize --loadCheckpoint=my_v4.bin --savePath=my_v4_q8.bin --bits=8
+
+# Q4 (ultra-compact): ~18× smaller than FP32, small quality trade-off
+$BIN quantize --loadCheckpoint=my_v4.bin --savePath=my_v4_q4.bin --bits=4
+```
+
+### Step 5 — Evaluate and generate
+
+```bash
+# Held-out validation loss (CE), perplexity (PPL), and bits-per-byte (BPB)
+$BIN eval \
+  --loadCheckpoint=my_v4_q8.bin \
+  --trainingFile=data.txt \
+  --tokenizer=tok.json \
+  --stream=true
+
+# Generate samples
+$BIN inference \
+  --loadCheckpoint=my_v4_q8.bin \
+  --tokenizer=tok.json \
+  --prompt="Your prompt " \
+  --numSamples=4 --genLength=64 --temp=0.75 --topP=0.9
+```
+
+---
+
+## 5. Recommended Presets
+
+### Preset A — General-Purpose Default (`v4 2L64 MoE 1+7`, ~322k params)
+Best quality on medium/larger corpora (~500 KB+) and **100% (150/150)** on algorithmic associative recall.
+
+```bash
+$BIN train \
+  --trainingFile=data.txt --tokenizer=tok.json --stream=true \
+  --n_embd=64 --n_head=4 --n_kv_head=2 --n_layer=2 \
+  --blockSize=64 --batchSize=16 --numSteps=1200 --seed=42 \
+  --n_experts=8 --top_k=2 --mlpMult=2.0 --mlpAct=relu2 \
+  --valueResidual=true --x0Residual=true \
+  --moeGate=sigmoid --biasGamma=0.005 \
+  --canonConv=4 --attnGate=head --embedNorm=true \
+  --opt=muon --lr=0.008 --muonLr=0.025 \
+  --lrSchedule=wsd --decayFrac=0.25 --warmup=0.05 --wd=0.01 --zLoss=0.001 \
+  --savePath=model_moe_v4.bin
+```
+
+### Preset B — Small Datasets, Source Code, or Tiniest Model (`v4 4L64 Dense`, ~217k params)
+Outperformed MoE on Alice in Wonderland (`148 KB`) and Rust source code (`309 KB`), still **100%** on associative recall, and compresses down to **242 KB Q8 / 143 KB Q4**.
+
+```bash
+$BIN train \
+  --trainingFile=data.txt --tokenizer=tok.json --stream=true \
+  --n_embd=64 --n_head=4 --n_kv_head=2 --n_layer=4 \
+  --blockSize=64 --batchSize=16 --numSteps=900 --seed=42 \
+  --n_experts=1 --top_k=0 --mlpMult=4.0 --mlpAct=relu2 \
+  --valueResidual=true --x0Residual=true --unetSkip=true \
+  --canonConv=4 --attnGate=head --embedNorm=true \
+  --opt=muon --lr=0.01 --muonLr=0.035 \
+  --lrSchedule=wsd --decayFrac=0.25 --warmup=0.05 --wd=0.01 --zLoss=0.001 \
+  --savePath=model_dense_v4.bin
+```
+
+### Preset C — Line-by-Line / Short Documents (`--stream=false`)
+For names, short sentences, or structured recall tasks where each line is an independent example:
+
+```bash
+$BIN train \
+  --trainingFile=lines.txt --tokenizer=tok.json --stream=false \
+  --n_embd=64 --n_head=4 --n_kv_head=2 --n_layer=2 \
+  --blockSize=48 --batchSize=16 --numSteps=600 --seed=42 \
+  --n_experts=8 --top_k=2 --mlpMult=2.0 --mlpAct=relu2 \
+  --valueResidual=true --x0Residual=true \
+  --moeGate=sigmoid --biasGamma=0.005 \
+  --canonConv=4 --attnGate=head --embedNorm=true \
+  --opt=muon --lr=0.008 --muonLr=0.025 \
+  --lrSchedule=wsd --decayFrac=0.25 --warmup=0.05 --wd=0.01 --zLoss=0.001 \
+  --savePath=model_lines_v4.bin
+```
+
+### Preset D — Scaling Up (`2L128 MoE 1+7`, ~1.22M params)
+For larger corpora and longer training budgets. Always quantize to Q8 afterwards (`1.26 MB`, **3.17× faster** decode than FP32).
+
+```bash
+$BIN train \
+  --trainingFile=big_data.txt --tokenizer=tok.json --stream=true \
+  --n_embd=128 --n_head=4 --n_kv_head=2 --n_layer=2 \
+  --blockSize=64 --batchSize=16 --gradAccum=2 --numSteps=2000 --seed=42 \
+  --n_experts=8 --top_k=2 --mlpMult=2.0 --mlpAct=relu2 \
+  --valueResidual=true --x0Residual=true \
+  --moeGate=sigmoid --biasGamma=0.005 \
+  --canonConv=4 --attnGate=head --embedNorm=true \
+  --opt=muon --lr=0.006 --muonLr=0.02 \
+  --lrSchedule=wsd --decayFrac=0.25 --warmup=0.05 --wd=0.01 --zLoss=0.001 \
+  --savePath=model_128_v4.bin
+```
+
+---
+
+## 6. Quantize, Evaluate & Generate
+
+### Quantize
+```bash
+$BIN quantize --loadCheckpoint=model.bin --savePath=model_q8.bin --bits=8
+$BIN quantize --loadCheckpoint=model.bin --savePath=model_q4.bin --bits=4
+```
+- Accepts FP32 checkpoints (`v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `4.0-gpt`).
+- Training-only Multi-Token Prediction (`--mtpWeight`) weights are automatically omitted from quantized files (**0 bytes overhead** at deployment).
+
+### Evaluate
+```bash
+$BIN eval \
+  --loadCheckpoint=model_q8.bin \
+  --trainingFile=data.txt \
+  --tokenizer=tok.json \
+  --stream=true
+```
+Reports:
+- `val_ce` — average cross-entropy loss (lower is better).
+- `ppl` — perplexity `exp(val_ce)` (lower is better).
+- `bpb` — bits per UTF-8 byte (lower is better; comparable across different tokenizer vocab sizes!).
+- `tok/s` — validation throughput.
+
+The validation split uses a **fixed deterministic seed**, so comparing multiple runs on the same `data.txt` is always apples-to-apples. Match `--stream=true|false` to how you trained.
+
+### Inference (Text Generation)
+```bash
+$BIN inference \
+  --loadCheckpoint=model_q8.bin \
+  --tokenizer=tok.json \
+  --prompt="First Citizen:" \
+  --numSamples=4 \
+  --genLength=80 \
+  --temp=0.75 \
+  --topP=0.9 \
+  --sampleTopK=0 \
+  --seed=42
+```
+- `--temp=0` → greedy decoding (always picks the highest-probability token).
+- `--temp=0.6`–`0.8` + `--topP=0.9` → balanced, coherent output.
+- `--temp=1.0+` → more varied / creative (higher risk of gibberish).
+- `--sampleTopK=40` → restrict sampling to the top 40 tokens (note: use `--sampleTopK`, **not** `--top_k`, which controls MoE routing!).
+- `--genLength=0` → defaults to the model's `block_size`.
+
+---
+
+## 7. Resume, Checkpoints & Logging
+
+- **Periodic saves:** add `--saveEvery=500` to emit `my_v4_step500.bin`, `my_v4_step1000.bin`, etc.
+- **Control verbosity:** `--logEvery=50` (training log interval), `--evalEvery=200` (`0` = auto ~5 evals during training + final).
+- **Disable final save** (for quick experiments): `--saveOnComplete=false`.
+- **Backward compatibility:** `eval`, `inference`, and `quantize` load `v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `3.0-gpt-q8`, `3.0-gpt-q4`, `4.0-gpt`, `4.0-gpt-q8`, and `4.0-gpt-q4`.
+- **Resume training** from an existing FP32 checkpoint: pass `--loadCheckpoint=my_v4_step500.bin` alongside your `train` command.
+
+---
+
+## 8. Complete CLI Flag Reference
+
+All flags use **`--key=value`** syntax (with an `=` sign — do not use spaces).
+
+### Subcommands
+| Subcommand | Purpose |
+|---|---|
+| `train-tokenizer` | Train and save a BPE tokenizer JSON |
+| `train` | Train a model from scratch (or from `--loadCheckpoint`) |
+| `eval` | Evaluate `val_ce`, `ppl`, `bpb` on a held-out split (FP32 / Q8 / Q4) |
+| `quantize` | Convert an FP32 checkpoint to standalone Q8 or Q4 |
+| `inference` | Fast KV-cache text generation (FP32 / Q8 / Q4) |
+
+### Model Architecture
+| Flag | Default | Description |
+|---|---|---|
+| `--n_embd` | `16` | Hidden dimension (use multiples of 64 for best AVX-512 alignment) |
+| `--n_head` | `4` | Query attention heads |
+| `--n_kv_head` | `2` | Key/value heads (GQA; must divide `--n_head`) |
+| `--n_layer` | `1` | Number of transformer blocks |
+| `--blockSize` | `16` | Maximum context length |
+| `--rmsnormGamma` | `true` | Learnable RMSNorm scale parameters |
+| `--qkNorm` | `true` | QK-Norm on attention queries/keys |
+| `--tieWeights` | `true` | Tie `lm_head` weights with token embeddings |
+
+### MLP & MoE
+| Flag | Default | Description |
+|---|---|---|
+| `--n_experts` | `4` | `1` for dense MLP; `>1` for DeepSeek-style MoE (1 shared + `N-1` sparse) |
+| `--top_k` | `2` | Active sparse experts per token (`0` for dense) |
+| `--mlpMult` | `4.0` | Inner MLP expansion factor (use `2.0` for MoE 1+7, `4.0`–`6.0` for dense) |
+| `--mlpAct` | `swiglu` | MLP activation: `swiglu` or `relu2` (recommended for v3/v4) |
+| `--moeGate` | `softmax` | Router gating: `softmax` or `sigmoid` (aux-loss-free balancing) |
+| `--biasGamma` | `0.005` | Bias update rate for `sigmoid` aux-free MoE balancing |
+| `--auxLoss` | `0.01` | Load-balancing auxiliary loss weight (for `softmax` MoE) |
+| `--zLoss` | `0.001` | Router logit z-loss stabilization weight |
+| `--routerGrad` | `true` | Enable exact router gradient flow |
+| `--smartInit` | `true` | Depth-scaled residual projection initialization |
+
+### v3 / v4 Upgrades
+| Flag | Default | Description |
+|---|---|---|
+| `--valueResidual` | `false` | Value residual from layer 0 (recommended: `true`) |
+| `--x0Residual` | `false` | Residual connection to initial embedding `x₀` (recommended: `true`) |
+| `--logitCap` | `0.0` | Soft-cap final logits via `cap * tanh(z/cap)` (`0` = off) |
+| `--canonConv` | `0` | Causal depthwise Conv1d kernel size on `ln1`/`ln2` (recommended: `4`) |
+| `--attnGate` | `none` | SDPA output gate: `none`, `head` (recommended), or `full` |
+| `--embedNorm` | `false` | Pre-`x₀` RMSNorm on embeddings (recommended: `true`) |
+| `--unetSkip` | `false` | U-Net skip from layer `i` to `L-1-i` (useful for `--n_layer>=4`) |
+| `--attnWindow` | `0` | Local sliding-window width (`0` = full global causal attention) |
+| `--globalEvery` | `0` | Force full global attention every `G` layers when `--attnWindow>0` |
+| `--mtpWeight` | `0.0` | Training-only 1-step lookahead (`t+2`) aux loss weight (e.g. `0.2`) |
+
+### Optimizer, Schedule & Training
+| Flag | Default | Description |
+|---|---|---|
+| `--opt` | `adamw` | Optimizer: `adamw` or `muon` (recommended for v3/v4) |
+| `--lr` | `0.01` | Peak AdamW learning rate |
+| `--muonLr` | `0` | Peak Muon LR (`0` = auto `3 × --lr`) |
+| `--muonMom` | `0.95` | Muon Nesterov momentum |
+| `--ema` | `0.0` | Exponential moving average decay (e.g. `0.995`; `0` = off) |
+| `--numSteps` | `1000` | Number of optimizer steps |
+| `--batchSize` | `1` | Sequences per micro-batch |
+| `--gradAccum` | `1` | Micro-batches accumulated per optimizer step |
+| `--lrSchedule` | `cosine` | Schedule: `cosine`, `linear`, or `wsd` (recommended for v4) |
+| `--warmup` | `0.05` | Fraction of steps for linear warmup |
+| `--decayFrac` | `0.20` | Final decay fraction for `wsd` (recommended: `0.25`) |
+| `--minLrRatio` | `0.1` | Floor LR as a fraction of peak LR |
+| `--beta1` / `--beta2` | `0.9` / `0.98` | AdamW beta parameters |
+| `--wd` | `0.01` | Weight decay (not applied to 1D norms/biases) |
+| `--gradClip` | `1.0` | Global gradient norm clip (`0` = off) |
+| `--valSplit` | `0.05` | Fraction of lines held out for validation |
+| `--stream` | `false` | `true` for continuous text; `false` for one-doc-per-line |
+| `--seed` | random | Fixed RNG seed for reproducible runs |
+| `--threads` | `0` | Rayon thread count (`0` = auto) |
+
+### Data, I/O, Quantization & Sampling
+| Flag | Default | Description |
+|---|---|---|
+| `--trainingFile` | `input.txt` | Path to training/eval text file |
+| `--tokenizer` | `./tokenizer.json` | Path to tokenizer JSON |
+| `--vocabSize` | `512` | Target vocabulary size for `train-tokenizer` |
+| `--savePath` | `./gpt_checkpoint.bin` | Output path for `train` or `quantize` |
+| `--loadCheckpoint` | `""` | Input checkpoint path for `eval`, `inference`, `quantize`, or resume |
+| `--saveEvery` | `0` | Save intermediate checkpoint every N steps (`0` = off) |
+| `--saveOnComplete` | `true` | Save final checkpoint at end of training |
+| `--logEvery` | `1` | Log training metrics every N steps |
+| `--evalEvery` | `0` | Run validation every N steps (`0` = auto) |
+| `--bits` | `8` | Quantization bit-width for `quantize`: `8` (Q8) or `4` (Q4) |
+| `--prompt` | `""` | Seed text for `inference` |
+| `--numSamples` | `20` | Number of samples to generate |
+| `--genLength` | `0` | Max tokens to generate per sample (`0` = `blockSize`) |
+| `--temp` | `0.5` | Sampling temperature (`0` = greedy) |
+| `--topP` | `1.0` | Nucleus sampling threshold |
+| `--sampleTopK` | `0` | Top-K token sampling cap (`0` = off) |
+
+*(Case-insensitive aliases like `--block_size`, `--n_experts`, `--mlp_act`, `--top_p`, `--lr_schedule`, etc. are also accepted.)*
+
+---
+
+## 9. Choosing the Right Flags & Common Gotchas
+
+- **Always use `--key=value`:** `--temp 0.8` is ignored; write `--temp=0.8`.
+- **Check your subcommand spelling:** an unrecognized subcommand falls back to `train`. Always spell `train-tokenizer`, `train`, `eval`, `quantize`, or `inference` accurately.
+- **`--top_k` vs `--sampleTopK`:** `--top_k` is the number of active MoE experts per token. Use `--sampleTopK` for generation sampling.
+- **Avoid `--attnGate=full` unless experimenting:** `--attnGate=head` matched its quality (`3.2000` vs `3.2011`) with fewer parameters and faster decoding.
+- **Be careful with `--attnWindow`:** hybrid local+global attention (`--attnWindow=16 --globalEvery=2`) can slightly help smooth prose, but hurts exact retrieval when relevant context lies beyond the window (it dropped associative recall from `100%` to `8%`). Keep `--attnWindow=0` (full causal attention) for general-purpose models.
+- **Use aligned widths (`--n_embd=64`, `128`, …):** widths like `48` are slower due to non-64-byte SIMD/cacheline alignment.
+- **Tokenizer mismatch:** if you train a new model on new data, use its matching `tok.json` for `eval` and `inference`.
+- **On small datasets (`< ~500 KB`):** prefer **Preset B** (`4L64 Dense`) over MoE. On larger corpora (`~1 MB+`), **Preset A** (`2L64 MoE 1+7`) pulls ahead.
+- **Small batch Muon speed:** Muon has a small fixed step cost; keep `--batchSize=16 --blockSize=64` (or `--gradAccum=2`) so it stays well amortized.
+
+---
+
+## 10. Runtime SIMD Control & Tests
+
+Override automatic CPU detection at any time via `GPT_SIMD`:
+
+```bash
+GPT_SIMD=avx512 $BIN eval --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin --trainingFile=data.txt --tokenizer=models/t_n_s.json --stream=true
+GPT_SIMD=avx2   $BIN eval --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin --trainingFile=data.txt --tokenizer=models/t_n_s.json --stream=true
+GPT_SIMD=scalar $BIN eval --loadCheckpoint=models/hero_v4_moe8_gH_q8.bin --trainingFile=data.txt --tokenizer=models/t_n_s.json --stream=true
+```
+
+Run the unit tests across all three tiers:
+
+```bash
+cargo test --release
+GPT_SIMD=avx2   cargo test --release
+GPT_SIMD=scalar cargo test --release
+```
+
+All 11 tests (SIMD GEMMs, Q8/Q4 quantization kernels, BPE exactness, v1–v4 gradient checks, and KV-cache parity) match across all three tiers.
