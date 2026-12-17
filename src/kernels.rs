@@ -1666,12 +1666,12 @@ unsafe fn muon_ns5_avx512(x: &mut [f32], nx: &mut [f32], a_buf: &mut [f32], aa_b
 
 #[cfg(target_arch="x86_64")]
 #[target_feature(enable="avx512f,fma,avx2")]
-unsafe fn attn_fwd_avx512_hd16(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&mut[f32],ao:&mut[f32],scores_buf:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,head_tri_base:usize,attn_scale:f32,window:usize){
+unsafe fn attn_fwd_avx512_hd16(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&mut[f32],ao:&mut[f32],scores_buf:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,head_tri_base:usize,attn_scale:f32){
  use std::arch::x86_64::*;
  let (qp,kp,vp,pp,ap,sp)=(q_r.as_ptr(),k_r.as_ptr(),v_r.as_ptr(),probs.as_mut_ptr(),ao.as_mut_ptr(),scores_buf.as_mut_ptr());
  for tq in 0..slen {
   let q=_mm512_loadu_ps(qp.add((s0+tq)*d+q_h_off));
-  let tk_start=if window>0 && tq+1>window {tq+1-window} else {0};
+  let tk_start=0;
   let k_base=s0+tk_start; let num_k=tq+1-tk_start;
   let mut max_s=f32::NEG_INFINITY;
   for tk in 0..num_k { let sc=hsum512(_mm512_mul_ps(q,_mm512_loadu_ps(kp.add((k_base+tk)*kv+kv_h_off))))*attn_scale; *sp.add(tk)=sc; if sc>max_s {max_s=sc;} }
@@ -1687,12 +1687,12 @@ unsafe fn attn_fwd_avx512_hd16(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&mut[f32],
 }
 #[cfg(target_arch="x86_64")]
 #[target_feature(enable="avx512f,fma")]
-unsafe fn attn_bwd_avx512_hd16(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&[f32],dao:&[f32],dq:&mut[f32],dk:&mut[f32],dv:&mut[f32],dwp:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,head_tri_base:usize,attn_scale:f32,window:usize){
+unsafe fn attn_bwd_avx512_hd16(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&[f32],dao:&[f32],dq:&mut[f32],dk:&mut[f32],dv:&mut[f32],dwp:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,head_tri_base:usize,attn_scale:f32){
  use std::arch::x86_64::*;
  let (qp,kp,vp,pp,dop)=(q_r.as_ptr(),k_r.as_ptr(),v_r.as_ptr(),probs.as_ptr(),dao.as_ptr());
  let (dqp,dkp,dvp,dwp)=(dq.as_mut_ptr(),dk.as_mut_ptr(),dv.as_mut_ptr(),dwp.as_mut_ptr());
  for tq in 0..slen {
-  let tk_start=if window>0 && tq+1>window {tq+1-window} else {0};
+  let tk_start=0;
   let k_base=s0+tk_start; let num_k=tq+1-tk_start;
   let pw=pp.add(head_tri_base+tq*(tq+1)/2);
   let do_row=dop.add((s0+tq)*d+q_h_off); let do_v=_mm512_loadu_ps(do_row);
@@ -1714,20 +1714,20 @@ unsafe fn attn_bwd_avx512_hd16(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&[f32],dao
 
 // ---- GQA group-2 fused attention (hd=16, AVX-512): two Q heads share one KV head.
 // K/V loaded once per (tq,tk); backward does one dk/dv read-modify-write instead of two.
-pub fn attn_gqa2_fwd(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&mut[f32],ao:&mut[f32],scores_buf:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,tri0:usize,tri1:usize,attn_scale:f32,window:usize)->bool{
+pub fn attn_gqa2_fwd(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&mut[f32],ao:&mut[f32],scores_buf:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,tri0:usize,tri1:usize,attn_scale:f32)->bool{
     let _prof = Prof::new(3);
     #[cfg(target_arch="x86_64")]
     if simd_tier()==SimdTier::Avx512F && scores_buf.len()>=2*slen && !attn_old() {
-        unsafe { attn_gqa2_fwd_avx512(q_r,k_r,v_r,probs,ao,scores_buf,s0,slen,d,kv,q_h_off,kv_h_off,tri0,tri1,attn_scale,window); }
+        unsafe { attn_gqa2_fwd_avx512(q_r,k_r,v_r,probs,ao,scores_buf,s0,slen,d,kv,q_h_off,kv_h_off,tri0,tri1,attn_scale); }
         return true;
     }
     false
 }
-pub fn attn_gqa2_bwd(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&[f32],dao:&[f32],dq:&mut[f32],dk:&mut[f32],dv:&mut[f32],dwp:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,tri0:usize,tri1:usize,attn_scale:f32,window:usize)->bool{
+pub fn attn_gqa2_bwd(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&[f32],dao:&[f32],dq:&mut[f32],dk:&mut[f32],dv:&mut[f32],dwp:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,tri0:usize,tri1:usize,attn_scale:f32)->bool{
     let _prof = Prof::new(4);
     #[cfg(target_arch="x86_64")]
     if simd_tier()==SimdTier::Avx512F && dwp.len()>=2*slen && !attn_old() {
-        unsafe { attn_gqa2_bwd_avx512(q_r,k_r,v_r,probs,dao,dq,dk,dv,dwp,s0,slen,d,kv,q_h_off,kv_h_off,tri0,tri1,attn_scale,window); }
+        unsafe { attn_gqa2_bwd_avx512(q_r,k_r,v_r,probs,dao,dq,dk,dv,dwp,s0,slen,d,kv,q_h_off,kv_h_off,tri0,tri1,attn_scale); }
         return true;
     }
     false
@@ -1738,14 +1738,14 @@ fn attn_old()->bool{
 }
 #[cfg(target_arch="x86_64")]
 #[target_feature(enable="avx512f,fma,avx2")]
-unsafe fn attn_gqa2_fwd_avx512(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&mut[f32],ao:&mut[f32],scores_buf:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,tri0:usize,tri1:usize,attn_scale:f32,window:usize){
+unsafe fn attn_gqa2_fwd_avx512(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&mut[f32],ao:&mut[f32],scores_buf:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,tri0:usize,tri1:usize,attn_scale:f32){
  use std::arch::x86_64::*;
  let (qp,kp,vp,pp,ap,sp)=(q_r.as_ptr(),k_r.as_ptr(),v_r.as_ptr(),probs.as_mut_ptr(),ao.as_mut_ptr(),scores_buf.as_mut_ptr());
  let sp1=sp.add(slen);
  for tq in 0..slen {
   let q0=_mm512_loadu_ps(qp.add((s0+tq)*d+q_h_off));
   let q1=_mm512_loadu_ps(qp.add((s0+tq)*d+q_h_off+16));
-  let tk_start=if window>0 && tq+1>window {tq+1-window} else {0};
+  let tk_start=0;
   let k_base=s0+tk_start; let num_k=tq+1-tk_start;
   let (mut max0,mut max1)=(f32::NEG_INFINITY,f32::NEG_INFINITY);
   for tk in 0..num_k {
@@ -1779,13 +1779,13 @@ unsafe fn attn_gqa2_fwd_avx512(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&mut[f32],
 }
 #[cfg(target_arch="x86_64")]
 #[target_feature(enable="avx512f,fma")]
-unsafe fn attn_gqa2_bwd_avx512(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&[f32],dao:&[f32],dq:&mut[f32],dk:&mut[f32],dv:&mut[f32],dwp:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,tri0:usize,tri1:usize,attn_scale:f32,window:usize){
+unsafe fn attn_gqa2_bwd_avx512(q_r:&[f32],k_r:&[f32],v_r:&[f32],probs:&[f32],dao:&[f32],dq:&mut[f32],dk:&mut[f32],dv:&mut[f32],dwp:&mut[f32],s0:usize,slen:usize,d:usize,kv:usize,q_h_off:usize,kv_h_off:usize,tri0:usize,tri1:usize,attn_scale:f32){
  use std::arch::x86_64::*;
  let (qp,kp,vp,pp,dop)=(q_r.as_ptr(),k_r.as_ptr(),v_r.as_ptr(),probs.as_ptr(),dao.as_ptr());
  let (dqp,dkp,dvp,dwp)=(dq.as_mut_ptr(),dk.as_mut_ptr(),dv.as_mut_ptr(),dwp.as_mut_ptr());
  let dwp1=dwp.add(slen);
  for tq in 0..slen {
-  let tk_start=if window>0 && tq+1>window {tq+1-window} else {0};
+  let tk_start=0;
   let k_base=s0+tk_start; let num_k=tq+1-tk_start;
   let tri_off=tq*(tq+1)/2;
   let (pw0,pw1)=(pp.add(tri0+tri_off),pp.add(tri1+tri_off));
@@ -1829,24 +1829,24 @@ pub fn attn_seq_head_fwd(
     scores_buf: &mut [f32],
     s0: usize, slen: usize,
     d: usize, kv: usize, q_h_off: usize, kv_h_off: usize, hd: usize,
-    head_tri_base: usize, attn_scale: f32, window: usize,
+    head_tri_base: usize, attn_scale: f32,
 ) {
     let _prof = Prof::new(3);
     #[cfg(target_arch = "x86_64")]
-    if simd_tier() == SimdTier::Avx512F && hd == 16 { unsafe { attn_fwd_avx512_hd16(q_r,k_r,v_r,probs,ao,scores_buf,s0,slen,d,kv,q_h_off,kv_h_off,head_tri_base,attn_scale,window); } return; }
+    if simd_tier() == SimdTier::Avx512F && hd == 16 { unsafe { attn_fwd_avx512_hd16(q_r,k_r,v_r,probs,ao,scores_buf,s0,slen,d,kv,q_h_off,kv_h_off,head_tri_base,attn_scale); } return; }
     #[cfg(target_arch = "x86_64")]
     if simd_tier() != SimdTier::Scalar && hd >= 8 && hd % 8 == 0 {
         unsafe {
             attn_seq_head_fwd_avx2(
                 q_r, k_r, v_r, probs, ao, scores_buf,
-                s0, slen, d, kv, q_h_off, kv_h_off, hd, head_tri_base, attn_scale, window,
+                s0, slen, d, kv, q_h_off, kv_h_off, hd, head_tri_base, attn_scale,
             );
         }
         return;
     }
     for tq in 0..slen {
         let qt = &q_r[(s0 + tq) * d + q_h_off..(s0 + tq) * d + q_h_off + hd];
-        let tk_start = if window > 0 && tq + 1 > window { tq + 1 - window } else { 0 };
+        let tk_start = 0;
         let num_k = tq + 1 - tk_start;
         let mut max_s = f32::NEG_INFINITY;
         for tk in 0..num_k {
@@ -1885,7 +1885,7 @@ unsafe fn attn_seq_head_fwd_avx2(
     scores_buf: &mut [f32],
     s0: usize, slen: usize,
     d: usize, kv: usize, q_h_off: usize, kv_h_off: usize, hd: usize,
-    head_tri_base: usize, attn_scale: f32, window: usize,
+    head_tri_base: usize, attn_scale: f32,
 ) {
     use std::arch::x86_64::*;
     let qp = q_r.as_ptr();
@@ -1897,7 +1897,7 @@ unsafe fn attn_seq_head_fwd_avx2(
 
     for tq in 0..slen {
         let qt = qp.add((s0 + tq) * d + q_h_off);
-        let tk_start = if window > 0 && tq + 1 > window { tq + 1 - window } else { 0 };
+        let tk_start = 0;
         let k_base = s0 + tk_start;
         let num_k = tq + 1 - tk_start;
         let mut max_s = f32::NEG_INFINITY;
@@ -1994,23 +1994,23 @@ pub fn attn_seq_head_bwd(
     d_weights_tmp: &mut [f32], d_scores_tmp: &mut [f32],
     s0: usize, slen: usize,
     d: usize, kv: usize, q_h_off: usize, kv_h_off: usize, hd: usize,
-    head_tri_base: usize, attn_scale: f32, window: usize,
+    head_tri_base: usize, attn_scale: f32,
 ) {
     let _prof = Prof::new(4);
     #[cfg(target_arch = "x86_64")]
-    if simd_tier() == SimdTier::Avx512F && hd == 16 { unsafe { attn_bwd_avx512_hd16(q_r,k_r,v_r,probs,dao,dq,dk,dv,d_weights_tmp,s0,slen,d,kv,q_h_off,kv_h_off,head_tri_base,attn_scale,window); } return; }
+    if simd_tier() == SimdTier::Avx512F && hd == 16 { unsafe { attn_bwd_avx512_hd16(q_r,k_r,v_r,probs,dao,dq,dk,dv,d_weights_tmp,s0,slen,d,kv,q_h_off,kv_h_off,head_tri_base,attn_scale); } return; }
     #[cfg(target_arch = "x86_64")]
     if simd_tier() != SimdTier::Scalar && hd >= 8 && hd % 8 == 0 {
         unsafe {
             attn_seq_head_bwd_avx2(
                 q_r, k_r, v_r, probs, dao, dq, dk, dv, d_weights_tmp, d_scores_tmp,
-                s0, slen, d, kv, q_h_off, kv_h_off, hd, head_tri_base, attn_scale, window,
+                s0, slen, d, kv, q_h_off, kv_h_off, hd, head_tri_base, attn_scale,
             );
         }
         return;
     }
     for tq in 0..slen {
-        let tk_start = if window > 0 && tq + 1 > window { tq + 1 - window } else { 0 };
+        let tk_start = 0;
         let k_base = s0 + tk_start;
         let num_k = tq + 1 - tk_start;
         let p_off = head_tri_base + tq * (tq + 1) / 2;
@@ -2050,7 +2050,7 @@ unsafe fn attn_seq_head_bwd_avx2(
     d_weights_tmp: &mut [f32], _d_scores_tmp: &mut [f32],
     s0: usize, slen: usize,
     d: usize, kv: usize, q_h_off: usize, kv_h_off: usize, hd: usize,
-    head_tri_base: usize, attn_scale: f32, window: usize,
+    head_tri_base: usize, attn_scale: f32,
 ) {
     use std::arch::x86_64::*;
     let qp = q_r.as_ptr();
@@ -2064,7 +2064,7 @@ unsafe fn attn_seq_head_bwd_avx2(
     let dwp = d_weights_tmp.as_mut_ptr();
 
     for tq in 0..slen {
-        let tk_start = if window > 0 && tq + 1 > window { tq + 1 - window } else { 0 };
+        let tk_start = 0;
         let k_base = s0 + tk_start;
         let num_k = tq + 1 - tk_start;
         let p_off = head_tri_base + tq * (tq + 1) / 2;

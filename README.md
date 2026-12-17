@@ -35,9 +35,14 @@ is opt-in, because the evidence genuinely differs by data type:
 | MTP | `--mtpWeight=0.2` | mixed alone, part of −0.239 combined | −0.004, zero inference cost | **default on** |
 | Canon conv | `--canonConv=4` | **−0.117**, algo recall synergy | +0.004 (hurts) | prose on, structured off |
 | Attention gate | `--attnGate=head` | −0.042 | noise | prose on, structured off |
-| U-Net skip | `--unetSkip=true` | −0.002 | +0.003 (hurts) | prose maybe, structured off |
-| Value/x0 residual | `--valueResidual/--x0Residual` | v3 features | +0.005/+0.008 (hurt) | structured off |
-| Sliding window | `--attnWindow=16` | −0.055, faster long ctx | +0.012 (hurts), breaks recall >window | long-context prose only |
 | Logit cap / qkNorm | `--logitCap/--qkNorm` | stability | noise | as needed |
+
+Removed after ablation (no benefit in either setting worth the code):
+U-Net skip (−0.002 prose / +0.003 structured), value/x0 residuals
+(+0.005/+0.008 structured), sliding-window attention (−0.055 prose but
++0.012 structured and breaks recall beyond the window). Their flags are
+gone; old checkpoints that had them enabled are rejected with a clear
+message, checkpoints with them off load and migrate (new saves are
+`4.1-gpt` / `4.1-gpt-q8|q4`).
 
 Full numbers: [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md) and [HOWTO.md](HOWTO.md).

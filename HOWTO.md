@@ -2,19 +2,23 @@
 
 A zero-Python, pure-Rust LLM training, evaluation, quantization, and inference engine engineered from scratch for maximum capability **per parameter, per byte, and per CPU second** across drama, narrative prose, real source code, and algorithmic retrieval tasks.
 
-v4 builds directly on v2 (hand-tuned `AVX-512F`/`AVX2+FMA`/Scalar SIMD, fast `BinaryHeap` BPE, GQA/RoPE/SwiGLU/MoE) and v3 (ReLU², Value Residual, `x₀` Residual, DeepSeek-V3 aux-free sigmoid MoE, logit soft-capping, Muon optimizer, standalone Q8 VNNI + Q4 AVX2 quantization) with **six scalable general-purpose architecture & training upgrades**:
+v4 builds directly on v2 (hand-tuned `AVX-512F`/`AVX2+FMA`/Scalar SIMD, fast `BinaryHeap` BPE, GQA/RoPE/SwiGLU/MoE) and v3 (ReLU², DeepSeek-V3 aux-free sigmoid MoE, logit soft-capping, Muon optimizer, standalone Q8 VNNI + Q4 AVX2 quantization) with these architecture & training upgrades:
 
 | v4 Feature | Flag | Purpose | Deployed Cost |
 |---|---|---|---|
 | **Canon-A + Canon-C** (`k=4` causal depthwise Conv1d on `ln1`/`ln2`, zero-init residual `y = x + Σ w_j·x_{t-j}`) | `--canonConv=4` | Instant local n-gram mixing prior to Attention and MLP/MoE; O(1) ring buffer during KV-cache decode | +0.5–1% params, ~0–4% runtime |
 | **Gated Attention (SDPA Output Gate)** | `--attnGate=head\|full` | Learnable input-dependent `sigmoid(W·ln1 + b)` gate (`b` init `+1.0`) suppressing attention sinks and sharpening sparse retrieval | `head`: +4 floats/token/layer (+0.5% params); `full`: +`d` |
 | **Embedding RMSNorm** | `--embedNorm=true` | Pre-`x₀` RMSNorm on token embeddings; conditions residual scale and Q/K/V projections | `+d` params (`+64`!) |
-| **U-Net Encoder–Decoder Skip** | `--unetSkip=true` | Zero-init scalar `β` skip from layer `i` to symmetric layer `L-1-i` (for `L ≥ 4`) | `L/2` scalars |
-| **Hybrid Sliding-Window + Global Attention** | `--attnWindow=W --globalEvery=G` | Local causal window `W` with global attention every `G` layers (keeps global retrieval layers while reducing long-context work) | 0 params; faster long-context |
 | **Multi-Token Prediction (MTP) Aux Head** | `--mtpWeight=0.2` | Training-only 1-step `t+2` lookahead head (`u = ln_f[t] + wte[tok[t+1]]`) | **0 bytes at Q8/Q4 deployment** |
 | **Warmup-Stable-Decay (WSD) + Grad Accum** | `--lrSchedule=wsd --decayFrac=0.25 --gradAccum=N` | Holds peak LR across the middle plateau before cosine annealing, accelerating phase transitions & grokking | 0 params |
 
-All legacy checkpoints remain **100% backward compatible**: `v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `3.0-gpt-q8`, `3.0-gpt-q4`, `4.0-gpt`, `4.0-gpt-q8`, and `4.0-gpt-q4` all load seamlessly.
+Checkpoint compatibility: new saves are `4.1-gpt` / `4.1-gpt-q8|q4`.
+Legacy `v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `3.0-gpt-q8|q4`, `4.0-gpt` and
+`4.0-gpt-q8|q4` still load **unless** they were trained with U-Net skip,
+value/x0 residuals, or sliding-window attention enabled — those three
+features were removed after ablation showed no benefit worth keeping, and
+such checkpoints are rejected with a clear message (retrain, or use an
+older build). Checkpoints with them off migrate transparently.
 
 ---
 
@@ -26,10 +30,10 @@ All legacy checkpoints remain **100% backward compatible**: `v1.0-gpt`, `v2.0-gp
 ├── HOWTO.md           # This guide
 └── src/
     ├── kernels.rs     # 117K — AVX-512F / AVX-512 VNNI / AVX2+FMA / Scalar kernels,
-    │                  #        sliding-window attn, canon_conv_{fwd,bwd,step},
+    │                  #        canon_conv_{fwd,bwd,step},
     │                  #        attn_gate_{fwd,bwd}, 8-row Q8 VNNI + Q4 AVX2 GEMV
     ├── tokenizer.rs   #  19K — FxHasher + inverted index + lazy BinaryHeap BPE
-    ├── model.rs       # 143K — v4 transformer, MTP head, U-Net skip, Canon, AttnGate,
+    ├── model.rs       # 143K — v4 transformer, MTP head, Canon, AttnGate,
     │                  #        DeepSeekMoE, Muon, EMA, v1/v2/v3/v4 loaders & grad checks
     ├── quant.rs       #  29K — Standalone Q8_R / Q4_0 inference engine (supports v3 & v4;
     │                  #        skips training-only MTP head; Canon ring buffer KV-cache)
@@ -71,7 +75,6 @@ $BIN train \
   --n_embd=64 --n_head=4 --n_kv_head=2 --n_layer=2 \
   --blockSize=64 --batchSize=16 --numSteps=1200 --seed=42 \
   --n_experts=8 --top_k=2 --mlpMult=2.0 --mlpAct=relu2 \
-  --valueResidual=true --x0Residual=true \
   --moeGate=sigmoid --biasGamma=0.005 \
   --canonConv=4 --attnGate=head --embedNorm=true \
   --opt=muon --lr=0.008 --muonLr=0.025 \
@@ -90,9 +93,11 @@ $BIN inference --loadCheckpoint=model_v4_q8.bin --tokenizer=tok.json \
   --prompt="The king " --numSamples=4 --genLength=64 --temp=0.75 --topP=0.9
 ```
 
-For deeper dense models (e.g., `4L d=64` on smaller datasets or code), swap `--n_experts=1 --top_k=0 --mlpMult=4.0 --n_layer=4 --unetSkip=true --lr=0.01 --muonLr=0.035`.
+For deeper dense models (e.g., `4L d=64` on smaller datasets or code), swap `--n_experts=1 --top_k=0 --mlpMult=4.0 --n_layer=4 --lr=0.01 --muonLr=0.035`.
 
-> **Tip:** Avoid `--attnWindow` smaller than your required recall distance on tasks needing arbitrary long-range lookup (see Algorithmic Recall below).
+> **Note:** U-Net skip, value/x0 residuals and sliding-window attention were
+> removed (see README). Historical ablation rows below that mention them are
+> kept as the evidence record; the flags no longer exist.
 
 ---
 
@@ -220,7 +225,7 @@ sample  4: [The king ]in the turn cost, because in accusation
 - **Subcommands:** `train-tokenizer`, `train`, `eval`, `quantize`, `inference`
 - **Model:** `--n_embd`, `--n_head`, `--n_kv_head`, `--n_layer`, `--blockSize`, `--rmsnormGamma`, `--qkNorm`, `--tieWeights`
 - **MoE & MLP:** `--n_experts`, `--top_k`, `--mlpMult`, `--mlpAct=swiglu|relu2`, `--moeGate=softmax|sigmoid`, `--biasGamma`, `--auxLoss`, `--zLoss`, `--routerGrad`
-- **v3/v4 Architecture:** `--valueResidual`, `--x0Residual`, `--logitCap`, `--canonConv=0|4`, `--attnGate=none|head|full`, `--unetSkip`, `--embedNorm`, `--attnWindow`, `--globalEvery`, `--mtpWeight`
+- **v3/v4 Architecture:** `--logitCap`, `--canonConv=0|4`, `--attnGate=none|head|full`, `--embedNorm`, `--mtpWeight`
 - **Optimizer & Schedule:** `--opt=adamw|muon`, `--lr`, `--muonLr` (`0` = auto `3×`), `--muonMom`, `--ema`, `--numSteps`, `--batchSize`, `--gradAccum`, `--lrSchedule=cosine|linear|wsd`, `--warmup`, `--decayFrac`, `--beta1`, `--beta2`, `--wd`, `--gradClip`, `--stream`
 - **Quantization:** `--bits=8|4` (with `quantize`), auto-detected in `eval` and `inference`
 - **Runtime Override:** `GPT_SIMD=avx512|avx2|scalar`

@@ -47,10 +47,6 @@ pub struct ModelConfig {
     #[serde(default = "default_mlp_act")]
     pub mlp_act: String,
     #[serde(default)]
-    pub use_value_residual: bool,
-    #[serde(default)]
-    pub use_x0_residual: bool,
-    #[serde(default)]
     pub moe_aux_free: bool,
     #[serde(default)]
     pub logit_cap: f32,
@@ -59,13 +55,7 @@ pub struct ModelConfig {
     #[serde(default)]
     pub attn_gate: u8, // 0=none, 1=per-head, 2=full elementwise
     #[serde(default)]
-    pub use_unet_skip: bool,
-    #[serde(default)]
     pub use_embed_norm: bool,
-    #[serde(default)]
-    pub attn_window: usize, // 0=full causal; >0=sliding window
-    #[serde(default)]
-    pub global_every: usize, // every k-th layer (1-based) is global full causal when attn_window>0
     #[serde(default)]
     pub mtp_weight: f32, // >0 enables 1-step training-only Multi-Token Prediction head
 }
@@ -94,31 +84,10 @@ impl ModelConfig {
         self.mlp_act == "relu2"
     }
     #[inline]
-    pub fn layer_window(&self, li: usize) -> usize {
-        if self.attn_window == 0 {
-            0
-        } else if self.global_every > 0 && (li + 1) % self.global_every == 0 {
-            0
-        } else {
-            self.attn_window
-        }
-    }
-    #[inline]
-    pub fn unet_src(&self, li: usize) -> Option<usize> {
-        if self.use_unet_skip && self.n_layer >= 2 && li >= (self.n_layer + 1) / 2 {
-            let src = self.n_layer - 1 - li;
-            if src < li { Some(src) } else { None }
-        } else {
-            None
-        }
-    }
-    #[inline]
     pub fn is_v4(&self) -> bool {
         self.canon_k > 0
             || self.attn_gate > 0
-            || self.use_unet_skip
             || self.use_embed_norm
-            || self.attn_window > 0
             || self.mtp_weight > 0.0
     }
     pub fn validate(&self) {
@@ -176,8 +145,75 @@ pub struct CheckpointV4 {
     pub router_bias: Vec<Vec<f32>>,
 }
 
+
+// Exact legacy v4.0-gpt wire format (bincode is positional!). Kept only so
+// checkpoints saved before U-Net skip / value+x0 residuals / sliding-window
+// attention were removed can be migrated (features off) or rejected clearly
+// (features on). New checkpoints are written as 4.1-gpt.
+#[derive(Serialize, Deserialize, Clone)]
+#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
+struct LegacyModelConfigV4 {
+    vocab_size: usize,
+    n_embd: usize,
+    n_head: usize,
+    n_kv_head: usize,
+    n_layer: usize,
+    block_size: usize,
+    n_experts: usize,
+    top_k: usize,
+    inner_dim: usize,
+    use_rmsnorm_gamma: bool,
+    use_qk_norm: bool,
+    tie_weights: bool,
+    router_grad: bool,
+    aux_loss_weight: f32,
+    z_loss_weight: f32,
+    eps_norm: f32,
+    mlp_act: String,
+    use_value_residual: bool,
+    use_x0_residual: bool,
+    moe_aux_free: bool,
+    logit_cap: f32,
+    canon_k: usize,
+    attn_gate: u8,
+    use_unet_skip: bool,
+    use_embed_norm: bool,
+    attn_window: usize,
+    global_every: usize,
+    mtp_weight: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
+struct LegacyCheckpointV4 {
+    version: String,
+    metadata: Option<String>,
+    optimizer_step: usize,
+    config: LegacyModelConfigV4,
+    param_data: Vec<f32>,
+    param_m: Vec<f32>,
+    param_v: Vec<f32>,
+    router_bias: Vec<Vec<f32>>,
+}
+
+fn reject_removed_features(fp: &str, value_residual: bool, x0_residual: bool, unet_skip: bool, attn_window: usize) {
+    let mut on = Vec::new();
+    if value_residual { on.push("valueResidual"); }
+    if x0_residual { on.push("x0Residual"); }
+    if unet_skip { on.push("unetSkip"); }
+    if attn_window > 0 { on.push("attnWindow"); }
+    if !on.is_empty() {
+        panic!(
+            "Checkpoint {} uses removed feature(s) {} (U-Net skip, value/x0 residuals and sliding-window attention were removed after ablation showed no benefit). Retrain, or load it with an older gpt-rust build.",
+            fp,
+            on.join(", ")
+        );
+    }
+}
+
 // Exact legacy v3.0-gpt wire format (bincode is positional!)
 #[derive(Serialize, Deserialize, Clone)]
+#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
 struct LegacyModelConfigV3 {
     vocab_size: usize,
     n_embd: usize,
@@ -203,6 +239,7 @@ struct LegacyModelConfigV3 {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
 struct LegacyCheckpointV3 {
     version: String,
     metadata: Option<String>,
@@ -216,6 +253,7 @@ struct LegacyCheckpointV3 {
 
 // Exact legacy v2.0-gpt wire format (bincode is positional!)
 #[derive(Serialize, Deserialize, Clone)]
+#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
 struct LegacyModelConfigV2 {
     vocab_size: usize,
     n_embd: usize,
@@ -236,6 +274,7 @@ struct LegacyModelConfigV2 {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
 struct LegacyCheckpointV2 {
     version: String,
     metadata: Option<String>,
@@ -248,6 +287,7 @@ struct LegacyCheckpointV2 {
 
 // Legacy v1.0-gpt checkpoint format for backward compatibility
 #[derive(Serialize, Deserialize, Clone)]
+#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
 struct LegacyCheckpointV1 {
     version: String,
     metadata: Option<String>,
@@ -259,6 +299,7 @@ struct LegacyCheckpointV1 {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
 struct LegacyCheckpointConfigV1 {
     vocab_size: usize,
     n_embd: usize,
@@ -301,9 +342,6 @@ pub struct LayerLayout {
     pub q_norm_gamma: Option<Span>,
     pub k_norm_gamma: Option<Span>,
     pub ln2_gamma: Option<Span>,
-    pub v_res_logit: Option<Span>,
-    pub x0_alpha: Option<Span>,
-    pub unet_beta: Option<Span>,
     pub canon1_w: Option<Span>,
     pub canon2_w: Option<Span>,
     pub attn_gate_w: Option<Span>,
@@ -354,7 +392,7 @@ impl ParamLayout {
         let embed_norm_gamma = if c.use_embed_norm && c.use_rmsnorm_gamma { Some(alloc(d, false)) } else { None };
         let use_relu2 = c.is_relu2();
         let mut layers = Vec::with_capacity(c.n_layer);
-        for li in 0..c.n_layer {
+        for _li in 0..c.n_layer {
             let ln1_gamma = if c.use_rmsnorm_gamma { Some(alloc(d, false)) } else { None };
             let wq = alloc(d * d, true); muon_mats.push((wq.off, d, d));
             let wk = alloc(d * kv, true); muon_mats.push((wk.off, d, kv));
@@ -363,9 +401,6 @@ impl ParamLayout {
             let q_norm_gamma = if c.use_qk_norm { Some(alloc(hd, false)) } else { None };
             let k_norm_gamma = if c.use_qk_norm { Some(alloc(hd, false)) } else { None };
             let ln2_gamma = if c.use_rmsnorm_gamma { Some(alloc(d, false)) } else { None };
-            let v_res_logit = if c.use_value_residual && li > 0 { Some(alloc(1, false)) } else { None };
-            let x0_alpha = if c.use_x0_residual && li > 0 { Some(alloc(1, false)) } else { None };
-            let unet_beta = if c.unet_src(li).is_some() { Some(alloc(1, false)) } else { None };
             let canon1_w = if c.canon_k > 0 { Some(alloc(c.canon_k * d, false)) } else { None };
             let canon2_w = if c.canon_k > 0 { Some(alloc(c.canon_k * d, false)) } else { None };
             let (attn_gate_w, attn_gate_b) = match c.attn_gate {
@@ -397,7 +432,7 @@ impl ParamLayout {
             }
             layers.push(LayerLayout {
                 ln1_gamma, wq, wk, wv, wo, q_norm_gamma, k_norm_gamma, ln2_gamma,
-                v_res_logit, x0_alpha, unet_beta, canon1_w, canon2_w, attn_gate_w, attn_gate_b,
+                canon1_w, canon2_w, attn_gate_w, attn_gate_b,
                 moe_router, fc1, gate, fc2,
             });
         }
@@ -436,7 +471,6 @@ struct LayerActs {
     k_rstd: AlignedBuf,       // [T * n_kv_head]
     q_rope: AlignedBuf,       // [T, d]
     k_rope: AlignedBuf,       // [T, kv]
-    v_raw: AlignedBuf,        // [T, kv]
     v: AlignedBuf,            // [T, kv]
     attn_probs: AlignedBuf,   // [n_head * sum_tri]
     attn_out_raw: AlignedBuf, // [T, d] (only when attn_gate > 0)
@@ -485,7 +519,6 @@ impl LayerActs {
             k_rstd: AlignedBuf::new(),
             q_rope: AlignedBuf::new(),
             k_rope: AlignedBuf::new(),
-            v_raw: AlignedBuf::new(),
             v: AlignedBuf::new(),
             attn_probs: AlignedBuf::new(),
             attn_out_raw: AlignedBuf::new(),
@@ -535,10 +568,6 @@ pub struct Workspace {
     d_v: AlignedBuf,
     emb_raw: AlignedBuf,
     emb_rstd: AlignedBuf,
-    x0: AlignedBuf,
-    d_x0: AlignedBuf,
-    d_v0: AlignedBuf,
-    d_unet_enc: Vec<AlignedBuf>,
     d_gate_logits: AlignedBuf,
     logit_cap_deriv: AlignedBuf,
     mtp_u: AlignedBuf,
@@ -550,9 +579,6 @@ pub struct Workspace {
     mtp_src_idx: Vec<usize>,
     mtp_next_tok: Vec<usize>,
     mtp_tgt_tok: Vec<usize>,
-    inf_x0: AlignedBuf,
-    inf_v0: AlignedBuf,
-    inf_unet_enc: Vec<AlignedBuf>,
     inf_canon_tmp: AlignedBuf,
     inf_gate_log: AlignedBuf,
     inf_gate_p: AlignedBuf,
@@ -611,10 +637,6 @@ impl Workspace {
             d_v: AlignedBuf::new(),
             emb_raw: AlignedBuf::new(),
             emb_rstd: AlignedBuf::new(),
-            x0: AlignedBuf::new(),
-            d_x0: AlignedBuf::new(),
-            d_v0: AlignedBuf::new(),
-            d_unet_enc: (0..c.n_layer).map(|_| AlignedBuf::new()).collect(),
             d_gate_logits: AlignedBuf::new(),
             logit_cap_deriv: AlignedBuf::new(),
             mtp_u: AlignedBuf::new(),
@@ -626,9 +648,6 @@ impl Workspace {
             mtp_src_idx: Vec::new(),
             mtp_next_tok: Vec::new(),
             mtp_tgt_tok: Vec::new(),
-            inf_x0: AlignedBuf::new(),
-            inf_v0: AlignedBuf::new(),
-            inf_unet_enc: (0..c.n_layer).map(|_| AlignedBuf::new()).collect(),
             inf_canon_tmp: AlignedBuf::new(),
             inf_gate_log: AlignedBuf::new(),
             inf_gate_p: AlignedBuf::new(),
@@ -840,15 +859,6 @@ impl GPT {
             if let Some(s) = l.ln2_gamma {
                 s.slice_mut(&mut params).fill(1.0);
             }
-            if let Some(s) = l.v_res_logit {
-                s.slice_mut(&mut params)[0] = -2.0;
-            }
-            if let Some(s) = l.x0_alpha {
-                s.slice_mut(&mut params)[0] = 0.0;
-            }
-            if let Some(s) = l.unet_beta {
-                s.slice_mut(&mut params)[0] = 0.0;
-            }
             if let Some(s) = l.canon1_w {
                 s.slice_mut(&mut params).fill(0.0);
             }
@@ -1005,9 +1015,6 @@ impl GPT {
             ws.emb_raw.ensure_len(t_tot * d);
             ws.emb_rstd.ensure_len(t_tot);
         }
-        if c.use_x0_residual {
-            ws.x0.ensure_len(t_tot * d);
-        }
         if c.n_layer > 0 {
             ws.layers[0].x_in.ensure_len(t_tot * d);
             if c.use_embed_norm {
@@ -1017,17 +1024,11 @@ impl GPT {
                 }
                 let eg = self.layout.embed_norm_gamma.map(|s| s.slice(&self.params));
                 rmsnorm_fwd(&ws.emb_raw[..t_tot * d], eg, &mut ws.layers[0].x_in[..t_tot * d], &mut ws.emb_rstd[..t_tot], t_tot, d, c.eps_norm);
-                if c.use_x0_residual {
-                    ws.x0[..t_tot * d].copy_from_slice(&ws.layers[0].x_in[..t_tot * d]);
-                }
             } else {
                 for t in 0..t_tot {
                     let tok = input_tokens[t];
                     let src = &wte[tok * d..(tok + 1) * d];
                     ws.layers[0].x_in[t * d..(t + 1) * d].copy_from_slice(src);
-                    if c.use_x0_residual {
-                        ws.x0[t * d..(t + 1) * d].copy_from_slice(src);
-                    }
                 }
             }
         } else {
@@ -1043,37 +1044,13 @@ impl GPT {
         // 2. Transformer layers forward
         for li in 0..c.n_layer {
             let ll = &self.layout.layers[li];
-            let unet_src_opt = c.unet_src(li);
-            let (v0_opt, unet_x_opt, la, next_x_slice) = if li == 0 {
-                if c.n_layer > 1 {
-                    let (left, right) = ws.layers.split_at_mut(1);
-                    right[0].x_in.ensure_len(t_tot * d);
-                    (None, None, &mut left[0], &mut right[0].x_in[..t_tot * d])
-                } else {
-                    (None, None, &mut ws.layers[0], &mut ws.x_final[..t_tot * d])
-                }
-            } else if li + 1 < c.n_layer {
+            let (la, next_x_slice) = if li + 1 < c.n_layer {
                 let (left, right) = ws.layers.split_at_mut(li + 1);
-                let (l_cur_split, l_self) = left.split_at_mut(li);
-                let v0s = Some(&l_cur_split[0].v[..t_tot * kv]);
-                let us = unet_src_opt.map(|s| &l_cur_split[s].x_in[..t_tot * d]);
                 right[0].x_in.ensure_len(t_tot * d);
-                (v0s, us, &mut l_self[0], &mut right[0].x_in[..t_tot * d])
+                (&mut left[li], &mut right[0].x_in[..t_tot * d])
             } else {
-                let (l_cur_split, l_self) = ws.layers.split_at_mut(li);
-                let v0s = Some(&l_cur_split[0].v[..t_tot * kv]);
-                let us = unet_src_opt.map(|s| &l_cur_split[s].x_in[..t_tot * d]);
-                (v0s, us, &mut l_self[0], &mut ws.x_final[..t_tot * d])
+                (&mut ws.layers[li], &mut ws.x_final[..t_tot * d])
             };
-
-            if let (Some(b_span), Some(ux)) = (ll.unet_beta, unet_x_opt) {
-                let beta = self.params[b_span.off];
-                vec_axpy(&mut la.x_in[..t_tot * d], beta, ux);
-            }
-            if let Some(a_span) = ll.x0_alpha {
-                let alpha = self.params[a_span.off];
-                vec_axpy(&mut la.x_in[..t_tot * d], alpha, &ws.x0[..t_tot * d]);
-            }
 
             la.ln1_out.ensure_len(t_tot * d);
             la.ln1_rstd.ensure_len(t_tot);
@@ -1109,18 +1086,6 @@ impl GPT {
             sgemm_nn(t_tot, d, kv, 1.0, ln1_o, d, ll.wk.slice(&self.params), kv, 0.0, &mut la.k_raw[..t_tot * kv], kv);
             sgemm_nn(t_tot, d, kv, 1.0, ln1_o, d, ll.wv.slice(&self.params), kv, 0.0, &mut la.v[..t_tot * kv], kv);
 
-            if let (Some(vl_span), Some(v0)) = (ll.v_res_logit, v0_opt) {
-                la.v_raw.ensure_len(t_tot * kv);
-                la.v_raw[..t_tot * kv].copy_from_slice(&la.v[..t_tot * kv]);
-                let g = sigmoid_scalar(self.params[vl_span.off]);
-                let om = 1.0 - g;
-                let vl = &mut la.v[..t_tot * kv];
-                let vr = &la.v_raw[..t_tot * kv];
-                for i in 0..t_tot * kv {
-                    vl[i] = om * vr[i] + g * v0[i];
-                }
-            }
-
             // --- Optional QK-Norm ---
             if c.use_qk_norm {
                 la.q_normed.ensure_len(t_tot * d);
@@ -1153,7 +1118,6 @@ impl GPT {
             }
             let scores = &mut ws.d_scores[..2 * max_seq_len];
 
-            let win = c.layer_window(li);
             for b in 0..n_seqs {
                 let s0 = seq_offsets[b];
                 let slen = seq_offsets[b + 1] - s0;
@@ -1165,7 +1129,7 @@ impl GPT {
                     if grp == 2 && hd == 16 && h + 1 < nh
                         && attn_gqa2_fwd(q_r, k_r, v_r, probs, ao, scores,
                             s0, slen, d, kv, h * hd, kv_h * hd,
-                            h * tri_sum + tri_base, (h + 1) * tri_sum + tri_base, attn_scale, win)
+                            h * tri_sum + tri_base, (h + 1) * tri_sum + tri_base, attn_scale)
                     {
                         h += 2;
                         continue;
@@ -1173,7 +1137,7 @@ impl GPT {
                     attn_seq_head_fwd(
                         q_r, k_r, v_r, probs, ao, scores,
                         s0, slen, d, kv, h * hd, kv_h * hd, hd,
-                        h * tri_sum + tri_base, attn_scale, win,
+                        h * tri_sum + tri_base, attn_scale,
                     );
                     h += 1;
                 }
@@ -1596,17 +1560,6 @@ impl GPT {
         let ln_f_dg = self.layout.ln_f_gamma.map(|s| s.slice_mut(&mut self.grads));
         rmsnorm_bwd(&ws.x_final[..t_tot * d], ln_f_g, &ws.ln_f_rstd[..t_tot], &ws.d_ln[..t_tot * d], &mut ws.d_x[..t_tot * d], ln_f_dg, t_tot, d);
 
-        if c.use_value_residual && c.n_layer > 1 {
-            ws.d_v0.resize_zero(t_tot * kv);
-        }
-        if c.use_x0_residual && c.n_layer > 1 {
-            ws.d_x0.resize_zero(t_tot * d);
-        }
-        if c.use_unet_skip && c.n_layer >= 2 {
-            for li in 0..c.n_layer / 2 {
-                ws.d_unet_enc[li].resize_zero(t_tot * d);
-            }
-        }
 
         // Reverse Transformer layers
         let aux_scale_per_layer = if c.n_layer > 0 && !c.moe_aux_free {
@@ -1831,7 +1784,6 @@ impl GPT {
             let probs = &la.attn_probs[..probs_total];
             let dao = &ws.d_attn_out[..t_tot * d];
 
-            let win = c.layer_window(li);
             for b in 0..n_seqs {
                 let s0 = seq_offsets[b];
                 let slen = seq_offsets[b + 1] - s0;
@@ -1849,7 +1801,7 @@ impl GPT {
                             &mut ws.d_v[..t_tot * kv],
                             &mut ws.d_weights_tmp,
                             s0, slen, d, kv, h * hd, kv_h * hd,
-                            h * tri_sum + tri_base, (h + 1) * tri_sum + tri_base, attn_scale, win)
+                            h * tri_sum + tri_base, (h + 1) * tri_sum + tri_base, attn_scale)
                     {
                         h += 2;
                         continue;
@@ -1862,7 +1814,7 @@ impl GPT {
                         &mut ws.d_weights_tmp,
                         &mut ws.d_scores,
                         s0, slen, d, kv, h * hd, kv_h * hd, hd,
-                        h * tri_sum + tri_base, attn_scale, win,
+                        h * tri_sum + tri_base, attn_scale,
                     );
                     h += 1;
                 }
@@ -1899,26 +1851,6 @@ impl GPT {
             sgemm_nt(t_tot, kv, d, 1.0, dk_proj, kv, ll.wk.slice(&self.params), kv, 1.0, d_ln1, d);
             sgemm_tn(d, t_tot, kv, 1.0, &la.ln1_out[..t_tot * d], d, dk_proj, kv, 1.0, ll.wk.slice_mut(&mut self.grads), kv);
 
-            if c.use_value_residual && c.n_layer > 1 {
-                if let Some(vl_span) = ll.v_res_logit {
-                    let g = sigmoid_scalar(self.params[vl_span.off]);
-                    let om = 1.0 - g;
-                    let v0 = &ws.layers[0].v[..t_tot * kv];
-                    let vr = &la.v_raw[..t_tot * kv];
-                    let dv = &mut ws.d_v[..t_tot * kv];
-                    let dv0 = &mut ws.d_v0[..t_tot * kv];
-                    let mut d_g = 0.0f32;
-                    for i in 0..t_tot * kv {
-                        d_g += dv[i] * (v0[i] - vr[i]);
-                        dv0[i] += g * dv[i];
-                        dv[i] *= om;
-                    }
-                    self.grads[vl_span.off] += d_g * g * om;
-                } else {
-                    vec_add_inplace(&mut ws.d_v[..t_tot * kv], &ws.d_v0[..t_tot * kv]);
-                }
-            }
-
             sgemm_nt(t_tot, kv, d, 1.0, &ws.d_v[..t_tot * kv], kv, ll.wv.slice(&self.params), kv, 1.0, d_ln1, d);
             sgemm_tn(d, t_tot, kv, 1.0, &la.ln1_out[..t_tot * d], d, &ws.d_v[..t_tot * kv], kv, 1.0, ll.wv.slice_mut(&mut self.grads), kv);
 
@@ -1938,26 +1870,9 @@ impl GPT {
                 rmsnorm_bwd(&la.x_in[..t_tot * d], ln1_g, &la.ln1_rstd[..t_tot], d_ln1, &mut ws.d_x[..t_tot * d], ln1_dg, t_tot, d);
             }
 
-            // If this encoder layer fed a U-Net skip, add incoming gradient to its post-x0 x_in
-            if c.use_unet_skip && c.n_layer >= 2 && li < c.n_layer / 2 {
-                vec_add_inplace(&mut ws.d_x[..t_tot * d], &ws.d_unet_enc[li][..t_tot * d]);
-            }
-            if let Some(a_span) = ll.x0_alpha {
-                let alpha = self.params[a_span.off];
-                self.grads[a_span.off] += vec_dot(&ws.d_x[..t_tot * d], &ws.x0[..t_tot * d]);
-                vec_axpy(&mut ws.d_x0[..t_tot * d], alpha, &ws.d_x[..t_tot * d]);
-            }
-            if let (Some(b_span), Some(src_li)) = (ll.unet_beta, c.unet_src(li)) {
-                let beta = self.params[b_span.off];
-                self.grads[b_span.off] += vec_dot(&ws.d_x[..t_tot * d], &ws.layers[src_li].x_in[..t_tot * d]);
-                vec_axpy(&mut ws.d_unet_enc[src_li][..t_tot * d], beta, &ws.d_x[..t_tot * d]);
-            }
         }
 
         // Backprop optional Embed RMSNorm & Embedding lookup
-        if c.use_x0_residual && c.n_layer > 1 {
-            vec_add_inplace(&mut ws.d_x[..t_tot * d], &ws.d_x0[..t_tot * d]);
-        }
         let d_emb_slice = if c.use_embed_norm && c.n_layer > 0 {
             ws.d_ln[..t_tot * d].fill(0.0);
             let eg = self.layout.embed_norm_gamma.map(|s| s.slice(&self.params));
@@ -2045,11 +1960,6 @@ impl GPT {
         }
 
         let wte = self.layout.wte.slice(&self.params);
-        if c.use_x0_residual { ws.inf_x0.ensure_len(t_tot * d); }
-        if c.use_value_residual { ws.inf_v0.ensure_len(t_tot * kv); }
-        if c.use_unet_skip {
-            for li in 0..c.n_layer / 2 { ws.inf_unet_enc[li].ensure_len(t_tot * d); }
-        }
         let use_relu2 = c.is_relu2();
         let canon_k = c.canon_k;
         let attn_gate_mode = c.attn_gate;
@@ -2062,21 +1972,9 @@ impl GPT {
             rmsnorm_fwd(&ws.inf_x[..t_tot * d], self.layout.embed_norm_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_proj[..t_tot * d], &mut ws.inf_rstd[..t_tot], t_tot, d, c.eps_norm);
             ws.inf_x[..t_tot * d].copy_from_slice(&ws.inf_proj[..t_tot * d]);
         }
-        if c.use_x0_residual {
-            ws.inf_x0[..t_tot * d].copy_from_slice(&ws.inf_x[..t_tot * d]);
-        }
 
         for li in 0..c.n_layer {
             let ll = &self.layout.layers[li];
-            if let (Some(b_span), Some(src_li)) = (ll.unet_beta, c.unet_src(li)) {
-                vec_axpy(&mut ws.inf_x[..t_tot * d], self.params[b_span.off], &ws.inf_unet_enc[src_li][..t_tot * d]);
-            }
-            if let Some(a_span) = ll.x0_alpha {
-                vec_axpy(&mut ws.inf_x[..t_tot * d], self.params[a_span.off], &ws.inf_x0[..t_tot * d]);
-            }
-            if c.use_unet_skip && li < c.n_layer / 2 {
-                ws.inf_unet_enc[li][..t_tot * d].copy_from_slice(&ws.inf_x[..t_tot * d]);
-            }
             rmsnorm_fwd(&ws.inf_x[..t_tot * d], ll.ln1_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_ln[..t_tot * d], &mut ws.inf_rstd[..t_tot], t_tot, d, c.eps_norm);
             if let Some(cw1) = ll.canon1_w {
                 ws.inf_canon_tmp.ensure_len(t_tot * d);
@@ -2086,15 +1984,6 @@ impl GPT {
             sgemm_nn(t_tot, d, d, 1.0, &ws.inf_ln[..t_tot * d], d, ll.wq.slice(&self.params), d, 0.0, &mut ws.inf_q[..t_tot * d], d);
             sgemm_nn(t_tot, d, kv, 1.0, &ws.inf_ln[..t_tot * d], d, ll.wk.slice(&self.params), kv, 0.0, &mut ws.inf_k[..t_tot * kv], kv);
             sgemm_nn(t_tot, d, kv, 1.0, &ws.inf_ln[..t_tot * d], d, ll.wv.slice(&self.params), kv, 0.0, &mut ws.inf_v[..t_tot * kv], kv);
-            if c.use_value_residual {
-                if li == 0 {
-                    ws.inf_v0[..t_tot * kv].copy_from_slice(&ws.inf_v[..t_tot * kv]);
-                } else if let Some(vl_span) = ll.v_res_logit {
-                    let g = sigmoid_scalar(self.params[vl_span.off]);
-                    let om = 1.0 - g;
-                    for i in 0..t_tot * kv { ws.inf_v[i] = om * ws.inf_v[i] + g * ws.inf_v0[i]; }
-                }
-            }
 
             if c.use_qk_norm {
                 ws.inf_proj.ensure_len(t_tot * d);
@@ -2115,11 +2004,10 @@ impl GPT {
                     let kv_h = h / grp;
                     let qh = h * hd;
                     let kvh = kv_h * hd;
-                    let win = c.layer_window(li);
-                    for tq in 0..slen {
+                            for tq in 0..slen {
                         let qt = &ws.inf_q[(s0 + tq) * d + qh..(s0 + tq) * d + qh + hd];
-                        let tk_start = if win > 0 && tq + 1 > win { tq + 1 - win } else { 0 };
-                        let num_k = tq + 1 - tk_start;
+                        let tk_start = 0;
+                        let num_k = tq + 1;
                         let mut mx = f32::NEG_INFINITY;
                         for tk in 0..num_k {
                             let kpos = s0 + tk_start + tk;
@@ -2292,11 +2180,6 @@ impl GPT {
             ws.inf_exps.resize(c.block_size, 0.0);
         }
 
-        if c.use_x0_residual { ws.inf_x0.ensure_len(d); }
-        if c.use_value_residual { ws.inf_v0.ensure_len(kv); }
-        if c.use_unet_skip {
-            for li in 0..c.n_layer / 2 { ws.inf_unet_enc[li].ensure_len(d); }
-        }
         let use_relu2 = c.is_relu2();
         let canon_k = c.canon_k;
         let attn_gate_mode = c.attn_gate;
@@ -2306,22 +2189,12 @@ impl GPT {
             rmsnorm_fwd(&ws.inf_x[..d], self.layout.embed_norm_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_proj[..d], &mut ws.inf_rstd[..1], 1, d, c.eps_norm);
             ws.inf_x[..d].copy_from_slice(&ws.inf_proj[..d]);
         }
-        if c.use_x0_residual { ws.inf_x0[..d].copy_from_slice(&ws.inf_x[..d]); }
         let cos_t = &self.rope_cos[pos * half..(pos + 1) * half];
         let sin_t = &self.rope_sin[pos * half..(pos + 1) * half];
         let seq_len_now = pos + 1;
 
         for li in 0..c.n_layer {
             let ll = &self.layout.layers[li];
-            if let (Some(b_span), Some(src_li)) = (ll.unet_beta, c.unet_src(li)) {
-                vec_axpy(&mut ws.inf_x[..d], self.params[b_span.off], &ws.inf_unet_enc[src_li][..d]);
-            }
-            if let Some(a_span) = ll.x0_alpha {
-                vec_axpy(&mut ws.inf_x[..d], self.params[a_span.off], &ws.inf_x0[..d]);
-            }
-            if c.use_unet_skip && li < c.n_layer / 2 {
-                ws.inf_unet_enc[li][..d].copy_from_slice(&ws.inf_x[..d]);
-            }
             rmsnorm_fwd(&ws.inf_x[..d], ll.ln1_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_ln[..d], &mut ws.inf_rstd[..1], 1, d, c.eps_norm);
             if let Some(cw1) = ll.canon1_w {
                 ws.inf_canon_tmp.ensure_len(d);
@@ -2331,15 +2204,6 @@ impl GPT {
             sgemm_nn(1, d, d, 1.0, &ws.inf_ln[..d], d, ll.wq.slice(&self.params), d, 0.0, &mut ws.inf_q[..d], d);
             sgemm_nn(1, d, kv, 1.0, &ws.inf_ln[..d], d, ll.wk.slice(&self.params), kv, 0.0, &mut ws.inf_k[..kv], kv);
             sgemm_nn(1, d, kv, 1.0, &ws.inf_ln[..d], d, ll.wv.slice(&self.params), kv, 0.0, &mut ws.inf_v[..kv], kv);
-            if c.use_value_residual {
-                if li == 0 {
-                    ws.inf_v0[..kv].copy_from_slice(&ws.inf_v[..kv]);
-                } else if let Some(vl_span) = ll.v_res_logit {
-                    let g = sigmoid_scalar(self.params[vl_span.off]);
-                    let om = 1.0 - g;
-                    for i in 0..kv { ws.inf_v[i] = om * ws.inf_v[i] + g * ws.inf_v0[i]; }
-                }
-            }
 
             if c.use_qk_norm {
                 rmsnorm_fwd(&ws.inf_q[..d], ll.q_norm_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_proj[..d], &mut ws.inf_rstd[..nh], nh, hd, c.eps_norm);
@@ -2356,9 +2220,8 @@ impl GPT {
             vc[pos * kv..(pos + 1) * kv].copy_from_slice(&ws.inf_v[..kv]);
 
             let (kc, vc) = kv_cache.layer_slice(li);
-            let win = c.layer_window(li);
-            let tk_start = if win > 0 && seq_len_now > win { seq_len_now - win } else { 0 };
-            let num_k = seq_len_now - tk_start;
+            let tk_start = 0;
+            let num_k = seq_len_now;
             ws.inf_attn[..d].fill(0.0);
             for h in 0..nh {
                 let kv_h = h / grp;
@@ -2498,10 +2361,10 @@ impl GPT {
             param_v.extend_from_slice(&opt.v[off..off + len]);
         }
         let is_v4 = self.cfg.is_v4();
-        let is_v3 = self.cfg.is_relu2() || self.cfg.use_value_residual || self.cfg.use_x0_residual || self.cfg.moe_aux_free || self.cfg.logit_cap > 0.0 || self.cfg.n_experts == 1;
+        let is_v3 = self.cfg.is_relu2() || self.cfg.moe_aux_free || self.cfg.logit_cap > 0.0 || self.cfg.n_experts == 1;
         let bytes = if is_v4 {
             let cp = CheckpointV4 {
-                version: "4.0-gpt".to_string(),
+                version: "4.1-gpt".to_string(),
                 metadata: Some(serde_json::to_string(&meta).unwrap_or_default()),
                 optimizer_step: step,
                 config: self.cfg.clone(),
@@ -2523,7 +2386,7 @@ impl GPT {
                     inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
                     tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
                     z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
-                    use_value_residual: c.use_value_residual, use_x0_residual: c.use_x0_residual,
+                    use_value_residual: false, use_x0_residual: false,
                     moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
                 },
                 param_data,
@@ -2562,16 +2425,16 @@ impl GPT {
             };
             bincode::serialize(&cp).unwrap()
         };
-        let ver = if is_v4 { "4.0-gpt" } else if is_v3 { "3.0-gpt" } else { "2.0-gpt" };
+        let ver = if is_v4 { "4.1-gpt" } else if is_v3 { "3.0-gpt" } else { "2.0-gpt" };
         fs::write(fp, &bytes).unwrap();
         println!("Saved checkpoint to {} ({}, {:.2} MB)", fp, ver, bytes.len() as f64 / 1_048_576.0);
     }
 
     pub fn load_checkpoint_file(fp: &str, smart_init_unused: bool) -> (Self, AdamW, usize) {
         let bytes = fs::read(fp).unwrap_or_else(|e| panic!("Cannot read checkpoint {}: {}", fp, e));
-        // Try v4.0 first
+        // Try current v4.1 first
         if let Ok(cp) = bincode::deserialize::<CheckpointV4>(&bytes) {
-            if cp.version == "4.0-gpt" {
+            if cp.version == "4.1-gpt" {
                 let mut dummy_rng = rand::thread_rng();
                 let mut model = GPT::new(cp.config.clone(), smart_init_unused, &mut dummy_rng);
                 let mut opt = AdamW::new(model.layout.total, 0.001, 0.9, 0.95, 0.0);
@@ -2589,7 +2452,47 @@ impl GPT {
                 }
                 opt.t = cp.optimizer_step;
                 println!(
-                    "Loaded checkpoint {} (v4.0-gpt, {} params, step {}, {:.2} MB)",
+                    "Loaded checkpoint {} (v4.1-gpt, {} params, step {}, {:.2} MB)",
+                    fp, src_off, cp.optimizer_step, bytes.len() as f64 / 1_048_576.0
+                );
+                return (model, opt, cp.optimizer_step);
+            }
+        }
+
+        // Legacy v4.0-gpt (pre-removal wire format): migrate if the removed
+        // features were off, reject clearly if they were on.
+        if let Ok(cp) = bincode::deserialize::<LegacyCheckpointV4>(&bytes) {
+            if cp.version == "4.0-gpt" {
+                let c = &cp.config;
+                reject_removed_features(fp, c.use_value_residual, c.use_x0_residual, c.use_unet_skip, c.attn_window);
+                let cfg = ModelConfig {
+                    vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
+                    n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
+                    inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
+                    tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
+                    z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
+                    moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
+                    canon_k: c.canon_k, attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm,
+                    mtp_weight: c.mtp_weight,
+                };
+                let mut dummy_rng = rand::thread_rng();
+                let mut model = GPT::new(cfg, smart_init_unused, &mut dummy_rng);
+                let mut opt = AdamW::new(model.layout.total, 0.001, 0.9, 0.95, 0.0);
+                let mut src_off = 0usize;
+                for &(off, len, _) in &model.layout.wd_spans {
+                    model.params[off..off + len].copy_from_slice(&cp.param_data[src_off..src_off + len]);
+                    opt.m[off..off + len].copy_from_slice(&cp.param_m[src_off..src_off + len]);
+                    opt.v[off..off + len].copy_from_slice(&cp.param_v[src_off..src_off + len]);
+                    src_off += len;
+                }
+                if cp.router_bias.len() == model.router_bias.len() {
+                    for (dst, src) in model.router_bias.iter_mut().zip(cp.router_bias.iter()) {
+                        if dst.len() == src.len() { dst.copy_from_slice(src); }
+                    }
+                }
+                opt.t = cp.optimizer_step;
+                println!(
+                    "Loaded checkpoint {} (v4.0-gpt migrated, {} params, step {}, {:.2} MB)",
                     fp, src_off, cp.optimizer_step, bytes.len() as f64 / 1_048_576.0
                 );
                 return (model, opt, cp.optimizer_step);
@@ -2599,16 +2502,15 @@ impl GPT {
         if let Ok(cp) = bincode::deserialize::<LegacyCheckpointV3>(&bytes) {
             if cp.version == "3.0-gpt" {
                 let c = &cp.config;
+                reject_removed_features(fp, c.use_value_residual, c.use_x0_residual, false, 0);
                 let cfg = ModelConfig {
                     vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
                     n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
                     inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
                     tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
                     z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
-                    use_value_residual: c.use_value_residual, use_x0_residual: c.use_x0_residual,
                     moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
-                    canon_k: 0, attn_gate: 0, use_unet_skip: false, use_embed_norm: false,
-                    attn_window: 0, global_every: 0, mtp_weight: 0.0,
+                    canon_k: 0, attn_gate: 0, use_embed_norm: false, mtp_weight: 0.0,
                 };
                 let mut dummy_rng = rand::thread_rng();
                 let mut model = GPT::new(cfg, smart_init_unused, &mut dummy_rng);
@@ -2655,16 +2557,11 @@ impl GPT {
                     z_loss_weight: c.z_loss_weight,
                     eps_norm: c.eps_norm,
                     mlp_act: "swiglu".to_string(),
-                    use_value_residual: false,
-                    use_x0_residual: false,
                     moe_aux_free: false,
                     logit_cap: 0.0,
                     canon_k: 0,
                     attn_gate: 0,
-                    use_unet_skip: false,
                     use_embed_norm: false,
-                    attn_window: 0,
-                    global_every: 0,
                     mtp_weight: 0.0,
                 };
                 let mut dummy_rng = rand::thread_rng();
@@ -2707,16 +2604,11 @@ impl GPT {
             z_loss_weight: 0.0,
             eps_norm: 1e-5,
             mlp_act: "swiglu".to_string(),
-            use_value_residual: false,
-            use_x0_residual: false,
             moe_aux_free: false,
             logit_cap: 0.0,
             canon_k: 0,
             attn_gate: 0,
-            use_unet_skip: false,
             use_embed_norm: false,
-            attn_window: 0,
-            global_every: 0,
             mtp_weight: 0.0,
         };
         let mut dummy_rng = rand::thread_rng();
@@ -3000,16 +2892,11 @@ mod tests {
             z_loss_weight: 0.01,
             eps_norm: 1e-5,
             mlp_act: "swiglu".to_string(),
-            use_value_residual: false,
-            use_x0_residual: false,
             moe_aux_free: false,
             logit_cap: 0.0,
             canon_k: 0,
             attn_gate: 0,
-            use_unet_skip: false,
             use_embed_norm: false,
-            attn_window: 0,
-            global_every: 0,
             mtp_weight: 0.0,
         };
         let mut model = GPT::new(cfg.clone(), true, &mut rng);
@@ -3082,7 +2969,7 @@ mod tests {
     }
 
     #[test]
-    fn test_grad_check_v3_relu2_vres_x0_auxfree_cap() {
+    fn test_grad_check_v3_relu2_auxfree_cap() {
         let mut rng = StdRng::seed_from_u64(1337);
         let cfg = ModelConfig {
             vocab_size: 13,
@@ -3102,24 +2989,16 @@ mod tests {
             z_loss_weight: 0.01,
             eps_norm: 1e-5,
             mlp_act: "relu2".to_string(),
-            use_value_residual: true,
-            use_x0_residual: true,
             moe_aux_free: true,
             logit_cap: 10.0,
             canon_k: 0,
             attn_gate: 0,
-            use_unet_skip: false,
             use_embed_norm: false,
-            attn_window: 0,
-            global_every: 0,
             mtp_weight: 0.0,
         };
         let mut model = GPT::new(cfg.clone(), true, &mut rng);
         for x in model.params.iter_mut() {
             if *x != 0.0 && *x != 1.0 && *x != -2.0 { *x *= 2.0; }
-        }
-        for l in &model.layout.layers {
-            if let Some(s) = l.x0_alpha { model.params[s.off] = 0.25; }
         }
         let mut ws = Workspace::new(&cfg);
         let inputs = vec![1, 4, 2, 7, 3, 5];
@@ -3188,16 +3067,11 @@ mod tests {
             z_loss_weight: 0.0,
             eps_norm: 1e-5,
             mlp_act: "swiglu".to_string(),
-            use_value_residual: false,
-            use_x0_residual: false,
             moe_aux_free: false,
             logit_cap: 0.0,
             canon_k: 0,
             attn_gate: 0,
-            use_unet_skip: false,
             use_embed_norm: false,
-            attn_window: 0,
-            global_every: 0,
             mtp_weight: 0.0,
         };
         let mut model = GPT::new(cfg.clone(), true, &mut rng);
@@ -3256,16 +3130,11 @@ mod tests {
             z_loss_weight: 0.0,
             eps_norm: 1e-5,
             mlp_act: "swiglu".to_string(),
-            use_value_residual: false,
-            use_x0_residual: false,
             moe_aux_free: false,
             logit_cap: 0.0,
             canon_k: 0,
             attn_gate: 0,
-            use_unet_skip: false,
             use_embed_norm: false,
-            attn_window: 0,
-            global_every: 0,
             mtp_weight: 0.0,
         };
         let model = GPT::new(cfg.clone(), true, &mut rng);
@@ -3315,16 +3184,11 @@ mod tests {
                 z_loss_weight: 0.0,
                 eps_norm: 1e-5,
                 mlp_act: "relu2".to_string(),
-                use_value_residual: true,
-                use_x0_residual: true,
                 moe_aux_free: false,
                 logit_cap: 15.0,
                 canon_k: 3,
                 attn_gate: gate_mode,
-                use_unet_skip: true,
-                use_embed_norm: true,
-                attn_window: 3,
-                global_every: 2,
+                    use_embed_norm: true,
                 mtp_weight: 0.3,
             };
             let mut model = GPT::new(cfg.clone(), true, &mut rng);
@@ -3332,8 +3196,6 @@ mod tests {
             for l in &model.layout.layers {
                 if let Some(s) = l.canon1_w { for v in s.slice_mut(&mut model.params) { *v = rng.gen_range(-0.15..0.15); } }
                 if let Some(s) = l.canon2_w { for v in s.slice_mut(&mut model.params) { *v = rng.gen_range(-0.15..0.15); } }
-                if let Some(s) = l.x0_alpha { model.params[s.off] = 0.2; }
-                if let Some(s) = l.unet_beta { model.params[s.off] = 0.25; }
             }
             let mut ws = Workspace::new(&cfg);
             let inputs = vec![1, 4, 2, 7, 3, 5, 9, 2, 6];

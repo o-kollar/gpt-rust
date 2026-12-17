@@ -64,17 +64,12 @@ struct Config {
     aux_loss: f32,
     z_loss: f32,
     mlp_act: String,
-    use_value_residual: bool,
-    use_x0_residual: bool,
     moe_aux_free: bool,
     bias_gamma: f32,
     logit_cap: f32,
     canon_k: usize,
     attn_gate: u8,
-    use_unet_skip: bool,
     use_embed_norm: bool,
-    attn_window: usize,
-    global_every: usize,
     mtp_weight: f32,
     // Training
     num_steps: usize,
@@ -143,17 +138,12 @@ impl Config {
             aux_loss: 0.01,
             z_loss: 0.001,
             mlp_act: "swiglu".to_string(),
-            use_value_residual: false,
-            use_x0_residual: false,
             moe_aux_free: false,
             bias_gamma: 0.005,
             logit_cap: 0.0,
             canon_k: 0,
             attn_gate: 0,
-            use_unet_skip: false,
             use_embed_norm: true, // default: helps prose (-0.097) and structured (-0.006)
-            attn_window: 0,
-            global_every: 0,
             mtp_weight: 0.2, // default: training-only, zero inference cost
             num_steps: 1000,
             batch_size: 1,
@@ -234,8 +224,6 @@ impl Config {
                     "auxloss" | "aux_loss" => c.aux_loss = val.parse().unwrap_or(c.aux_loss),
                     "zloss" | "z_loss" => c.z_loss = val.parse().unwrap_or(c.z_loss),
                     "mlpact" | "mlp_act" => c.mlp_act = val.to_lowercase(),
-                    "valueresidual" | "value_residual" | "vres" => c.use_value_residual = Self::parse_bool(val, c.use_value_residual),
-                    "x0residual" | "x0_residual" | "x0" => c.use_x0_residual = Self::parse_bool(val, c.use_x0_residual),
                     "moegate" | "moe_gate" => c.moe_aux_free = val.to_lowercase() == "sigmoid" || val.to_lowercase() == "auxfree",
                     "moeauxfree" | "moe_aux_free" => c.moe_aux_free = Self::parse_bool(val, c.moe_aux_free),
                     "biasgamma" | "bias_gamma" => c.bias_gamma = val.parse().unwrap_or(c.bias_gamma),
@@ -248,10 +236,7 @@ impl Config {
                             _ => 0,
                         }
                     }
-                    "unetskip" | "unet_skip" | "unet" => c.use_unet_skip = Self::parse_bool(val, c.use_unet_skip),
                     "embednorm" | "embed_norm" => c.use_embed_norm = Self::parse_bool(val, c.use_embed_norm),
-                    "attnwindow" | "attn_window" | "window" => c.attn_window = val.parse().unwrap_or(c.attn_window),
-                    "globalevery" | "global_every" => c.global_every = val.parse().unwrap_or(c.global_every),
                     "mtpweight" | "mtp_weight" | "mtp" => c.mtp_weight = val.parse().unwrap_or(c.mtp_weight),
                     "gradaccum" | "grad_accum" => c.grad_accum = val.parse().unwrap_or(c.grad_accum).max(1),
                     "decayfrac" | "decay_frac" => c.decay_frac = val.parse().unwrap_or(c.decay_frac),
@@ -613,16 +598,11 @@ fn run_train(config: &Config) {
             z_loss_weight: config.z_loss,
             eps_norm: 1e-5,
             mlp_act: config.mlp_act.clone(),
-            use_value_residual: config.use_value_residual,
-            use_x0_residual: config.use_x0_residual,
             moe_aux_free: config.moe_aux_free,
             logit_cap: config.logit_cap,
             canon_k: config.canon_k,
             attn_gate: config.attn_gate,
-            use_unet_skip: config.use_unet_skip,
             use_embed_norm: config.use_embed_norm,
-            attn_window: config.attn_window,
-            global_every: config.global_every,
             mtp_weight: config.mtp_weight,
         };
         let m = GPT::new(cfg, config.smart_init, &mut rng);
@@ -638,11 +618,10 @@ fn run_train(config: &Config) {
         c.inner_dim, c.n_experts, c.n_sparse(), c.top_k
     );
     println!(
-        "Upgrades: act={} canon_k={} attn_gate={} unet={} emb_norm={} win={}/{} mtp={} vres={} x0={} gate={} cap={}",
+        "Upgrades: act={} canon_k={} attn_gate={} emb_norm={} mtp={} gate={} cap={}",
         c.mlp_act, c.canon_k,
         match c.attn_gate { 1 => "head", 2 => "full", _ => "none" },
-        c.use_unet_skip, c.use_embed_norm, c.attn_window, c.global_every, c.mtp_weight,
-        c.use_value_residual, c.use_x0_residual,
+        c.use_embed_norm, c.mtp_weight,
         if c.moe_aux_free { "sigmoid-auxfree" } else { "softmax" },
         c.logit_cap
     );
@@ -1320,9 +1299,9 @@ fn main() {
             println!("  Model:      --n_embd=16 --n_head=4 --n_kv_head=2 --n_layer=1 --blockSize=16");
             println!("  Dense (default): --dense=true (1 expert, no router/aux) | MoE opt-in: --n_experts=4 --top_k=2 --moeGate=softmax|sigmoid");
             println!("              --auxLoss=0.01 --zLoss=0.001 --routerGrad=true");
-            println!("  Arch v3/v4: --mlpAct=swiglu|relu2 --mlpMult=4.0 --valueResidual=false --x0Residual=false");
-            println!("              --canonConv=0(k=4) --attnGate=none|head|full --unetSkip=false --embedNorm=true(default)");
-            println!("              --attnWindow=0 --globalEvery=0 --mtpWeight=0.2(default, training-only) --logitCap=0.0");
+            println!("  Arch v3/v4: --mlpAct=swiglu|relu2 --mlpMult=4.0");
+            println!("              --canonConv=0(k=4) --attnGate=none|head|full --embedNorm=true(default)");
+            println!("              --mtpWeight=0.2(default, training-only) --logitCap=0.0");
             println!("              --rmsnormGamma=true --qkNorm=true --tieWeights=true");
             println!("  Optimizer:  --opt=adamw|muon --lr=0.01 --muonLr=0(auto=3x) --muonMom=0.95 --ema=0.0");
             println!("  Training:   --numSteps=1000 --batchSize=1 --gradAccum=1 --lrSchedule=cosine|linear|wsd");

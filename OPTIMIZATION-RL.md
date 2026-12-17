@@ -117,5 +117,12 @@ unetSkip -0.002, all-v4 combined -0.239; canon+gate+embedNorm+WSD together
 took algo recall 36% -> 100% (synergy).
 
 Conclusion for both uses: dense default; embedNorm + MTP default on (help both,
-MTP training-only); MoE/canon/unet/gates/residuals/window kept behind flags —
-enable for prose/general LM, leave off for structured/tool-calling.
+MTP training-only); MoE/canon/gates kept behind flags — enable for
+prose/general LM, leave off for structured/tool-calling.
+U-Net skip, value/x0 residuals and sliding-window attention were then
+REMOVED entirely: negligible-or-negative in both ablations (unet -0.002
+prose/+0.003 structured, residuals +0.005/+0.008 structured, window -0.055
+prose but +0.012 structured and breaks recall beyond the window).
+Flags/config/kernels deleted; new checkpoints are 4.1-gpt / 4.1-gpt-q8|q4.
+Legacy checkpoints with those features off migrate; with them on they are
+rejected with a clear message.

@@ -140,7 +140,6 @@ $BIN train \
   --n_embd=64 --n_head=4 --n_kv_head=2 --n_layer=2 \
   --blockSize=64 --batchSize=16 --numSteps=1200 --seed=42 \
   --n_experts=8 --top_k=2 --mlpMult=2.0 --mlpAct=relu2 \
-  --valueResidual=true --x0Residual=true \
   --moeGate=sigmoid --biasGamma=0.005 \
   --canonConv=4 --attnGate=head --embedNorm=true \
   --opt=muon --lr=0.008 --muonLr=0.025 \
@@ -190,7 +189,6 @@ $BIN train \
   --n_embd=64 --n_head=4 --n_kv_head=2 --n_layer=2 \
   --blockSize=64 --batchSize=16 --numSteps=1200 --seed=42 \
   --n_experts=8 --top_k=2 --mlpMult=2.0 --mlpAct=relu2 \
-  --valueResidual=true --x0Residual=true \
   --moeGate=sigmoid --biasGamma=0.005 \
   --canonConv=4 --attnGate=head --embedNorm=true \
   --opt=muon --lr=0.008 --muonLr=0.025 \
@@ -207,7 +205,6 @@ $BIN train \
   --n_embd=64 --n_head=4 --n_kv_head=2 --n_layer=4 \
   --blockSize=64 --batchSize=16 --numSteps=900 --seed=42 \
   --n_experts=1 --top_k=0 --mlpMult=4.0 --mlpAct=relu2 \
-  --valueResidual=true --x0Residual=true --unetSkip=true \
   --canonConv=4 --attnGate=head --embedNorm=true \
   --opt=muon --lr=0.01 --muonLr=0.035 \
   --lrSchedule=wsd --decayFrac=0.25 --warmup=0.05 --wd=0.01 --zLoss=0.001 \
@@ -223,7 +220,6 @@ $BIN train \
   --n_embd=64 --n_head=4 --n_kv_head=2 --n_layer=2 \
   --blockSize=48 --batchSize=16 --numSteps=600 --seed=42 \
   --n_experts=8 --top_k=2 --mlpMult=2.0 --mlpAct=relu2 \
-  --valueResidual=true --x0Residual=true \
   --moeGate=sigmoid --biasGamma=0.005 \
   --canonConv=4 --attnGate=head --embedNorm=true \
   --opt=muon --lr=0.008 --muonLr=0.025 \
@@ -240,7 +236,6 @@ $BIN train \
   --n_embd=128 --n_head=4 --n_kv_head=2 --n_layer=2 \
   --blockSize=64 --batchSize=16 --gradAccum=2 --numSteps=2000 --seed=42 \
   --n_experts=8 --top_k=2 --mlpMult=2.0 --mlpAct=relu2 \
-  --valueResidual=true --x0Residual=true \
   --moeGate=sigmoid --biasGamma=0.005 \
   --canonConv=4 --attnGate=head --embedNorm=true \
   --opt=muon --lr=0.006 --muonLr=0.02 \
@@ -257,7 +252,7 @@ $BIN train \
 $BIN quantize --loadCheckpoint=model.bin --savePath=model_q8.bin --bits=8
 $BIN quantize --loadCheckpoint=model.bin --savePath=model_q4.bin --bits=4
 ```
-- Accepts FP32 checkpoints (`v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `4.0-gpt`).
+- Accepts FP32 checkpoints (`v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `4.0-gpt`, `4.1-gpt`; legacy ones only if removed features were off).
 - Training-only Multi-Token Prediction (`--mtpWeight`) weights are automatically omitted from quantized files (**0 bytes overhead** at deployment).
 
 ### Evaluate
@@ -302,7 +297,7 @@ $BIN inference \
 - **Periodic saves:** add `--saveEvery=500` to emit `my_v4_step500.bin`, `my_v4_step1000.bin`, etc.
 - **Control verbosity:** `--logEvery=50` (training log interval), `--evalEvery=200` (`0` = auto ~5 evals during training + final).
 - **Disable final save** (for quick experiments): `--saveOnComplete=false`.
-- **Backward compatibility:** `eval`, `inference`, and `quantize` load `v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `3.0-gpt-q8`, `3.0-gpt-q4`, `4.0-gpt`, `4.0-gpt-q8`, and `4.0-gpt-q4`.
+- **Backward compatibility:** `eval`, `inference`, and `quantize` load `v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `3.0-gpt-q8|q4`, `4.0-gpt`, `4.0-gpt-q8|q4` (only if removed features were off), and current `4.1-gpt` / `4.1-gpt-q8|q4`.
 - **Resume training** from an existing FP32 checkpoint: pass `--loadCheckpoint=my_v4_step500.bin` alongside your `train` command.
 
 ---
@@ -349,15 +344,10 @@ All flags use **`--key=value`** syntax (with an `=` sign — do not use spaces).
 ### v3 / v4 Upgrades
 | Flag | Default | Description |
 |---|---|---|
-| `--valueResidual` | `false` | Value residual from layer 0 (recommended: `true`) |
-| `--x0Residual` | `false` | Residual connection to initial embedding `x₀` (recommended: `true`) |
 | `--logitCap` | `0.0` | Soft-cap final logits via `cap * tanh(z/cap)` (`0` = off) |
 | `--canonConv` | `0` | Causal depthwise Conv1d kernel size on `ln1`/`ln2` (recommended: `4`) |
 | `--attnGate` | `none` | SDPA output gate: `none`, `head` (recommended), or `full` |
 | `--embedNorm` | `false` | Pre-`x₀` RMSNorm on embeddings (recommended: `true`) |
-| `--unetSkip` | `false` | U-Net skip from layer `i` to `L-1-i` (useful for `--n_layer>=4`) |
-| `--attnWindow` | `0` | Local sliding-window width (`0` = full global causal attention) |
-| `--globalEvery` | `0` | Force full global attention every `G` layers when `--attnWindow>0` |
 | `--mtpWeight` | `0.0` | Training-only 1-step lookahead (`t+2`) aux loss weight (e.g. `0.2`) |
 
 ### Optimizer, Schedule & Training
@@ -413,7 +403,7 @@ All flags use **`--key=value`** syntax (with an `=` sign — do not use spaces).
 - **Check your subcommand spelling:** an unrecognized subcommand falls back to `train`. Always spell `train-tokenizer`, `train`, `eval`, `quantize`, or `inference` accurately.
 - **`--top_k` vs `--sampleTopK`:** `--top_k` is the number of active MoE experts per token. Use `--sampleTopK` for generation sampling.
 - **Avoid `--attnGate=full` unless experimenting:** `--attnGate=head` matched its quality (`3.2000` vs `3.2011`) with fewer parameters and faster decoding.
-- **Be careful with `--attnWindow`:** hybrid local+global attention (`--attnWindow=16 --globalEvery=2`) can slightly help smooth prose, but hurts exact retrieval when relevant context lies beyond the window (it dropped associative recall from `100%` to `8%`). Keep `--attnWindow=0` (full causal attention) for general-purpose models.
+- **Removed features:** U-Net skip, value/x0 residuals and sliding-window attention were removed after ablation; their flags no longer exist and old checkpoints that enabled them are rejected with a clear message (checkpoints with them off migrate; new saves are `4.1-gpt` / `4.1-gpt-q8|q4`).
 - **Use aligned widths (`--n_embd=64`, `128`, …):** widths like `48` are slower due to non-64-byte SIMD/cacheline alignment.
 - **Tokenizer mismatch:** if you train a new model on new data, use its matching `tok.json` for `eval` and `inference`.
 - **On small datasets (`< ~500 KB`):** prefer **Preset B** (`4L64 Dense`) over MoE. On larger corpora (`~1 MB+`), **Preset A** (`2L64 MoE 1+7`) pulls ahead.

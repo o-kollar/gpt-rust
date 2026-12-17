@@ -10,7 +10,7 @@
 //
 // Supports ALL v1.0 / v2.0 / v3.0 architectures:
 //   GQA, RoPE, RMSNorm gamma, QK-Norm, tied weights, SwiGLU, ReLU²,
-//   Value Residual, x0 Residual, DeepSeek-V3 aux-free sigmoid MoE, logit soft-cap,
+//   DeepSeek-V3 aux-free sigmoid MoE, logit soft-cap,
 //   and pure dense (n_experts = 1).
 // ============================================================================
 
@@ -137,9 +137,6 @@ pub struct QLayer {
     pub q_norm_gamma: Option<Vec<f32>>,
     pub k_norm_gamma: Option<Vec<f32>>,
     pub ln2_gamma: Option<Vec<f32>>,
-    pub v_res_logit: Option<f32>,
-    pub x0_alpha: Option<f32>,
-    pub unet_beta: Option<f32>,
     pub canon1_w: Option<Vec<f32>>,
     pub canon2_w: Option<Vec<f32>>,
     pub attn_gate_w: Option<QMat>,
@@ -169,9 +166,6 @@ pub struct QuantizedModel {
 
 pub struct QWorkspace {
     x: Vec<f32>,
-    x0: Vec<f32>,
-    v0: Vec<f32>,
-    unet_enc: Vec<Vec<f32>>,
     canon_tmp: Vec<f32>,
     ln: Vec<f32>,
     xu8: Vec<u8>,
@@ -207,9 +201,6 @@ impl QWorkspace {
         let qk_max = d.max(kv).max(inner);
         Self {
             x: vec![0.0; d],
-            x0: vec![0.0; d],
-            v0: vec![0.0; kv],
-            unet_enc: (0..c.n_layer / 2).map(|_| vec![0.0; d]).collect(),
             canon_tmp: vec![0.0; d],
             ln: vec![0.0; d],
             xu8: vec![0u8; qk_max],
@@ -302,9 +293,6 @@ impl QuantizedModel {
                 q_norm_gamma: ll.q_norm_gamma.map(|s| s.slice(&m.params).to_vec()),
                 k_norm_gamma: ll.k_norm_gamma.map(|s| s.slice(&m.params).to_vec()),
                 ln2_gamma: ll.ln2_gamma.map(|s| s.slice(&m.params).to_vec()),
-                v_res_logit: ll.v_res_logit.map(|s| m.params[s.off]),
-                x0_alpha: ll.x0_alpha.map(|s| m.params[s.off]),
-                unet_beta: ll.unet_beta.map(|s| m.params[s.off]),
                 canon1_w: ll.canon1_w.map(|s| s.slice(&m.params).to_vec()),
                 canon2_w: ll.canon2_w.map(|s| s.slice(&m.params).to_vec()),
                 attn_gate_w: ll.attn_gate_w.map(|s| QMat::from_fp32_colwise(s.slice(&m.params), d, gdim, bits)),
@@ -318,7 +306,7 @@ impl QuantizedModel {
         }
 
         let mut qm = Self {
-            version: if bits == 4 { "4.0-gpt-q4".to_string() } else { "4.0-gpt-q8".to_string() },
+            version: if bits == 4 { "4.1-gpt-q4".to_string() } else { "4.1-gpt-q8".to_string() },
             bits,
             cfg: c.clone(),
             wte,
@@ -362,7 +350,7 @@ impl QuantizedModel {
     pub fn try_load(fp: &str) -> Option<Self> {
         let bytes = fs::read(fp).ok()?;
         if let Ok(mut qm) = bincode::deserialize::<QuantizedModel>(&bytes) {
-            if qm.version == "4.0-gpt-q8" || qm.version == "4.0-gpt-q4" {
+            if qm.version == "4.1-gpt-q8" || qm.version == "4.1-gpt-q4" {
                 qm.build_rope();
                 println!(
                     "Loaded quantized model {} ({}, {:.2} KB = {:.3} MB)",
@@ -373,8 +361,86 @@ impl QuantizedModel {
                 return Some(qm);
             }
         }
+
+        // Legacy 4.0-gpt-q8/q4 (pre-removal wire format): migrate if U-Net
+        // skip / value+x0 residuals / sliding-window were off, else reject.
+        #[derive(Deserialize)]
+        #[allow(dead_code)] // legacy wire format
+        struct LegacyCfgV4 {
+            vocab_size: usize, n_embd: usize, n_head: usize, n_kv_head: usize, n_layer: usize,
+            block_size: usize, n_experts: usize, top_k: usize, inner_dim: usize,
+            use_rmsnorm_gamma: bool, use_qk_norm: bool, tie_weights: bool, router_grad: bool,
+            aux_loss_weight: f32, z_loss_weight: f32, eps_norm: f32, mlp_act: String,
+            use_value_residual: bool, use_x0_residual: bool, moe_aux_free: bool, logit_cap: f32,
+            canon_k: usize, attn_gate: u8, use_unet_skip: bool, use_embed_norm: bool,
+            attn_window: usize, global_every: usize, mtp_weight: f32,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)] // legacy wire format
+        struct LegacyQLayerV4 {
+            ln1_gamma: Option<Vec<f32>>, wq: QMat, wk: QMat, wv: QMat, wo: QMat,
+            q_norm_gamma: Option<Vec<f32>>, k_norm_gamma: Option<Vec<f32>>, ln2_gamma: Option<Vec<f32>>,
+            v_res_logit: Option<f32>, x0_alpha: Option<f32>, unet_beta: Option<f32>,
+            canon1_w: Option<Vec<f32>>, canon2_w: Option<Vec<f32>>,
+            attn_gate_w: Option<QMat>, attn_gate_b: Option<Vec<f32>>,
+            moe_router: Option<QMat>, router_bias: Vec<f32>,
+            fc1: Vec<QMat>, gate: Vec<QMat>, fc2: Vec<QMat>,
+        }
+        #[derive(Deserialize)]
+        #[allow(dead_code)] // legacy wire format
+        struct LegacyQuantV4 {
+            version: String, bits: u8, cfg: LegacyCfgV4, wte: QMat,
+            embed_norm_gamma: Option<Vec<f32>>, ln_f_gamma: Option<Vec<f32>>,
+            lm_head: Option<QMat>, layers: Vec<LegacyQLayerV4>,
+        }
+        if let Ok(lq) = bincode::deserialize::<LegacyQuantV4>(&bytes) {
+            if lq.version == "4.0-gpt-q8" || lq.version == "4.0-gpt-q4" {
+                let c = &lq.cfg;
+                let mut on = Vec::new();
+                if c.use_value_residual { on.push("valueResidual"); }
+                if c.use_x0_residual { on.push("x0Residual"); }
+                if c.use_unet_skip { on.push("unetSkip"); }
+                if c.attn_window > 0 { on.push("attnWindow"); }
+                if !on.is_empty() {
+                    panic!(
+                        "Quantized checkpoint {} uses removed feature(s) {} (U-Net skip, value/x0 residuals and sliding-window attention were removed). Re-quantize from a retrained model, or use an older gpt-rust build.",
+                        fp, on.join(", ")
+                    );
+                }
+                let cfg = ModelConfig {
+                    vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
+                    n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
+                    inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
+                    tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
+                    z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
+                    moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
+                    canon_k: c.canon_k, attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm,
+                    mtp_weight: c.mtp_weight,
+                };
+                let layers = lq.layers.into_iter().map(|l| QLayer {
+                    ln1_gamma: l.ln1_gamma, wq: l.wq, wk: l.wk, wv: l.wv, wo: l.wo,
+                    q_norm_gamma: l.q_norm_gamma, k_norm_gamma: l.k_norm_gamma, ln2_gamma: l.ln2_gamma,
+                    canon1_w: l.canon1_w, canon2_w: l.canon2_w,
+                    attn_gate_w: l.attn_gate_w, attn_gate_b: l.attn_gate_b,
+                    moe_router: l.moe_router, router_bias: l.router_bias,
+                    fc1: l.fc1, gate: l.gate, fc2: l.fc2,
+                }).collect();
+                let mut qm = QuantizedModel {
+                    version: lq.version, bits: lq.bits, cfg, wte: lq.wte,
+                    embed_norm_gamma: lq.embed_norm_gamma, ln_f_gamma: lq.ln_f_gamma,
+                    lm_head: lq.lm_head, layers, rope_cos: Vec::new(), rope_sin: Vec::new(),
+                };
+                qm.build_rope();
+                println!(
+                    "Loaded quantized model {} ({}, migrated, {:.2} KB = {:.3} MB)",
+                    fp, qm.version, bytes.len() as f64 / 1024.0, bytes.len() as f64 / 1_048_576.0
+                );
+                return Some(qm);
+            }
+        }
         // Fallback: legacy 3.0-gpt-q8 / 3.0-gpt-q4 wire format
         #[derive(Deserialize)]
+        #[allow(dead_code)] // legacy wire format
         struct LegacyCfgV3 {
             vocab_size: usize, n_embd: usize, n_head: usize, n_kv_head: usize, n_layer: usize,
             block_size: usize, n_experts: usize, top_k: usize, inner_dim: usize,
@@ -383,6 +449,7 @@ impl QuantizedModel {
             use_value_residual: bool, use_x0_residual: bool, moe_aux_free: bool, logit_cap: f32,
         }
         #[derive(Deserialize)]
+        #[allow(dead_code)] // legacy wire format
         struct LegacyQLayerV3 {
             ln1_gamma: Option<Vec<f32>>, wq: QMat, wk: QMat, wv: QMat, wo: QMat,
             q_norm_gamma: Option<Vec<f32>>, k_norm_gamma: Option<Vec<f32>>, ln2_gamma: Option<Vec<f32>>,
@@ -390,12 +457,19 @@ impl QuantizedModel {
             router_bias: Vec<f32>, fc1: Vec<QMat>, gate: Vec<QMat>, fc2: Vec<QMat>,
         }
         #[derive(Deserialize)]
+        #[allow(dead_code)] // legacy wire format
         struct LegacyQuantV3 {
             version: String, bits: u8, cfg: LegacyCfgV3, wte: QMat,
             ln_f_gamma: Option<Vec<f32>>, lm_head: Option<QMat>, layers: Vec<LegacyQLayerV3>,
         }
         let lq: LegacyQuantV3 = bincode::deserialize(&bytes).ok()?;
         if lq.version != "3.0-gpt-q8" && lq.version != "3.0-gpt-q4" { return None; }
+        if lq.cfg.use_value_residual || lq.cfg.use_x0_residual {
+            panic!(
+                "Quantized checkpoint {} uses removed feature(s) valueResidual/x0Residual. Re-quantize from a retrained model, or use an older gpt-rust build.",
+                fp
+            );
+        }
         let c = lq.cfg;
         let cfg = ModelConfig {
             vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
@@ -403,16 +477,13 @@ impl QuantizedModel {
             inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
             tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
             z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act,
-            use_value_residual: c.use_value_residual, use_x0_residual: c.use_x0_residual,
             moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
-            canon_k: 0, attn_gate: 0, use_unet_skip: false, use_embed_norm: false,
-            attn_window: 0, global_every: 0, mtp_weight: 0.0,
+            canon_k: 0, attn_gate: 0, use_embed_norm: false, mtp_weight: 0.0,
         };
         let layers = lq.layers.into_iter().map(|l| QLayer {
             ln1_gamma: l.ln1_gamma, wq: l.wq, wk: l.wk, wv: l.wv, wo: l.wo,
             q_norm_gamma: l.q_norm_gamma, k_norm_gamma: l.k_norm_gamma, ln2_gamma: l.ln2_gamma,
-            v_res_logit: l.v_res_logit, x0_alpha: l.x0_alpha,
-            unet_beta: None, canon1_w: None, canon2_w: None, attn_gate_w: None, attn_gate_b: None,
+            canon1_w: None, canon2_w: None, attn_gate_w: None, attn_gate_b: None,
             moe_router: l.moe_router, router_bias: l.router_bias, fc1: l.fc1, gate: l.gate, fc2: l.fc2,
         }).collect();
         let mut qm = QuantizedModel {
@@ -474,7 +545,6 @@ impl QuantizedModel {
             rmsnorm_fwd(&ws.x[..d], self.embed_norm_gamma.as_deref(), &mut ws.ln[..d], &mut ws.rstd, 1, d, c.eps_norm);
             ws.x[..d].copy_from_slice(&ws.ln[..d]);
         }
-        if c.use_x0_residual { ws.x0[..d].copy_from_slice(&ws.x[..d]); }
 
         let half = hd / 2;
         let cos_t = &self.rope_cos[pos * half..(pos + 1) * half];
@@ -483,15 +553,6 @@ impl QuantizedModel {
 
         for li in 0..c.n_layer {
             let l = &self.layers[li];
-            if let (Some(beta), Some(src_li)) = (l.unet_beta, c.unet_src(li)) {
-                vec_axpy(&mut ws.x[..d], beta, &ws.unet_enc[src_li][..d]);
-            }
-            if let Some(alpha) = l.x0_alpha {
-                vec_axpy(&mut ws.x[..d], alpha, &ws.x0[..d]);
-            }
-            if c.use_unet_skip && li < c.n_layer / 2 {
-                ws.unet_enc[li][..d].copy_from_slice(&ws.x[..d]);
-            }
             rmsnorm_fwd(&ws.x[..d], l.ln1_gamma.as_deref(), &mut ws.ln[..d], &mut ws.rstd, 1, d, c.eps_norm);
             if let Some(cw1) = &l.canon1_w {
                 canon_conv_step(&ws.ln[..d], cw1, &mut kv_cache.canon1_hist[li], &mut ws.canon_tmp[..d], d, canon_k);
@@ -501,16 +562,6 @@ impl QuantizedModel {
             l.wq.gemv(&ws.ln[..d], &ws.xu8[..d], xs, &mut ws.q[..d], false, 1.0);
             l.wk.gemv(&ws.ln[..d], &ws.xu8[..d], xs, &mut ws.k[..kv], false, 1.0);
             l.wv.gemv(&ws.ln[..d], &ws.xu8[..d], xs, &mut ws.v[..kv], false, 1.0);
-
-            if c.use_value_residual {
-                if li == 0 {
-                    ws.v0[..kv].copy_from_slice(&ws.v[..kv]);
-                } else if let Some(vl) = l.v_res_logit {
-                    let g = sigmoid_scalar(vl);
-                    let om = 1.0 - g;
-                    for i in 0..kv { ws.v[i] = om * ws.v[i] + g * ws.v0[i]; }
-                }
-            }
 
             if c.use_qk_norm {
                 rmsnorm_fwd(&ws.q[..d], l.q_norm_gamma.as_deref(), &mut ws.q_norm[..d], &mut ws.q_rstd, nh, hd, c.eps_norm);
@@ -526,9 +577,8 @@ impl QuantizedModel {
 
             let kc = &kv_cache.k[li];
             let vc = &kv_cache.v[li];
-            let win = c.layer_window(li);
-            let tk_start = if win > 0 && seq_len_now > win { seq_len_now - win } else { 0 };
-            let num_k = seq_len_now - tk_start;
+            let tk_start = 0;
+            let num_k = seq_len_now;
             ws.attn[..d].fill(0.0);
             for h in 0..nh {
                 let kvh = (h / grp) * hd;
