@@ -6,6 +6,7 @@ No ML frameworks. CPU only.
 
 ## Highlights
 
+- Lossless byte-fallback BPE: all 256 bytes plus explicit `<BOS>` / `<EOS>` plus registerable custom specials such as `<think>` / `<tool_call>`, syntax-aware boundary pre-tokenization by default (minimum vocab 258), so unseen UTF-8 round-trips instead of being dropped
 - Training and inference in one binary: `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `rl` (GRPO), `bench-ctx` (long-context bench)
 - Long context (≥4k): GQA-fused online-softmax decode attention (default), optional Q8 KV cache (`--kvCache=q8`, 3.4× smaller KV, slower at this scale), chunked GEMM prefill (`--prefillChunk=256`), RoPE NTK/position-interpolation scaling (`--ropeScale`, `--ropeInterp`, `--ctxSize` override on load). Numbers + honest limits: [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md#long-context-4k-gqa-fused-decode-q8-kv-chunked-prefill-rope-scaling)
 - AVX-512 kernels with runtime dispatch, parallel Muon, GQA-fused attention
@@ -60,8 +61,7 @@ Removed after ablation (no benefit in either setting worth the code):
 U-Net skip (−0.002 prose / +0.003 structured), value/x0 residuals
 (+0.005/+0.008 structured), sliding-window attention (−0.055 prose but
 +0.012 structured and breaks recall beyond the window). Their flags are
-gone; old checkpoints that had them enabled are rejected with a clear
-message, checkpoints with them off load and migrate (new saves are
-`4.1-gpt` / `4.1-gpt-q8|q4`).
+gone. Checkpoint formats up to `4.2-gpt` are no longer supported; new saves
+are `5.0-gpt` / `5.0-gpt-q8|q4`.
 
 Full numbers: [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md) and [HOWTO.md](HOWTO.md).

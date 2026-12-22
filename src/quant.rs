@@ -2,13 +2,13 @@
 // ON-DEVICE QUANTIZED INFERENCE ENGINE (Q8_R AVX-512 VNNI vpdpbusd & Q4_0)
 //
 // Deployment-only standalone checkpoints (zero optimizer state!):
-//   • "3.0-gpt-q8": per-row symmetric INT8 (i8 + f32 scale + precomputed i32 sum)
+//   • "5.0-gpt-q8": per-row symmetric INT8 (i8 + f32 scale + precomputed i32 sum)
 //     -> ~3.9x smaller than FP32 weights (~11.7x smaller than FP32 training ckpt!)
 //     -> Uses AVX-512 VNNI vpdpbusd (64 INT8xINT8->INT32 MACs/cycle, 4 rows parallel)
-//   • "3.0-gpt-q4": block-32 symmetric packed 4-bit (nibbles + f32 scale)
+//   • "5.0-gpt-q4": block-32 symmetric packed 4-bit (nibbles + f32 scale)
 //     -> ~6.4x smaller than FP32 weights (~19x smaller than FP32 training ckpt!)
 //
-// Supports ALL v1.0 / v2.0 / v3.0 architectures:
+// Supports the current architecture options:
 //   GQA, RoPE, RMSNorm gamma, QK-Norm, tied weights, SwiGLU, ReLU²,
 //   DeepSeek-V3 aux-free sigmoid MoE, logit soft-cap,
 //   and pure dense (n_experts = 1).
@@ -306,12 +306,7 @@ impl QuantizedModel {
         }
 
         let mut qm = Self {
-            version: match (bits == 4, c.rope_is_default()) {
-                (true, true) => "4.1-gpt-q4".to_string(),
-                (false, true) => "4.1-gpt-q8".to_string(),
-                (true, false) => "4.2-gpt-q4".to_string(),
-                (false, false) => "4.2-gpt-q8".to_string(),
-            },
+            version: if bits == 4 { "5.0-gpt-q4".to_string() } else { "5.0-gpt-q8".to_string() },
             bits,
             cfg: c.clone(),
             wte,
@@ -342,43 +337,7 @@ impl QuantizedModel {
     }
 
     pub fn save(&self, fp: &str) {
-        // Default RoPE: write exact 4.1 wire format (cfg without rope fields)
-        // so older builds can read it; non-default RoPE writes 4.2.
-        #[derive(Serialize)]
-        struct LegacyCfgV41 {
-            vocab_size: usize, n_embd: usize, n_head: usize, n_kv_head: usize, n_layer: usize,
-            block_size: usize, n_experts: usize, top_k: usize, inner_dim: usize,
-            use_rmsnorm_gamma: bool, use_qk_norm: bool, tie_weights: bool, router_grad: bool,
-            aux_loss_weight: f32, z_loss_weight: f32, eps_norm: f32, mlp_act: String,
-            moe_aux_free: bool, logit_cap: f32, canon_k: usize, attn_gate: u8,
-            use_embed_norm: bool, mtp_weight: f32,
-        }
-        #[derive(Serialize)]
-        struct LegacyQuantV41<'a> {
-            version: &'a str, bits: u8, cfg: LegacyCfgV41, wte: &'a QMat,
-            embed_norm_gamma: &'a Option<Vec<f32>>, ln_f_gamma: &'a Option<Vec<f32>>,
-            lm_head: &'a Option<QMat>, layers: &'a Vec<QLayer>,
-        }
-        let bytes = if self.cfg.rope_is_default() {
-            let c = &self.cfg;
-            let lq = LegacyQuantV41 {
-                version: &self.version, bits: self.bits,
-                cfg: LegacyCfgV41 {
-                    vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
-                    n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
-                    inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
-                    tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
-                    z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
-                    moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap, canon_k: c.canon_k,
-                    attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm, mtp_weight: c.mtp_weight,
-                },
-                wte: &self.wte, embed_norm_gamma: &self.embed_norm_gamma,
-                ln_f_gamma: &self.ln_f_gamma, lm_head: &self.lm_head, layers: &self.layers,
-            };
-            bincode::serialize(&lq).unwrap()
-        } else {
-            bincode::serialize(self).unwrap()
-        };
+        let bytes = bincode::serialize(self).unwrap();
         fs::write(fp, &bytes).unwrap();
         println!(
             "Saved quantized model to {} ({}, {:.2} KB = {:.3} MB)",
@@ -390,192 +349,16 @@ impl QuantizedModel {
 
     pub fn try_load(fp: &str) -> Option<Self> {
         let bytes = fs::read(fp).ok()?;
-        if let Ok(mut qm) = bincode::deserialize::<QuantizedModel>(&bytes) {
-            if qm.version == "4.2-gpt-q8" || qm.version == "4.2-gpt-q4" {
-                qm.build_rope();
-                println!(
-                    "Loaded quantized model {} ({}, {:.2} KB = {:.3} MB)",
-                    fp, qm.version,
-                    bytes.len() as f64 / 1024.0,
-                    bytes.len() as f64 / 1_048_576.0
-                );
-                return Some(qm);
-            }
+        let mut qm: QuantizedModel = bincode::deserialize(&bytes).ok()?;
+        if qm.version != "5.0-gpt-q8" && qm.version != "5.0-gpt-q4" {
+            return None;
         }
-
-        // Legacy 4.1-gpt-q8/q4 (cfg before rope_scale/rope_interp): migrate.
-        #[derive(Deserialize)]
-        struct LegacyCfgV41 {
-            vocab_size: usize, n_embd: usize, n_head: usize, n_kv_head: usize, n_layer: usize,
-            block_size: usize, n_experts: usize, top_k: usize, inner_dim: usize,
-            use_rmsnorm_gamma: bool, use_qk_norm: bool, tie_weights: bool, router_grad: bool,
-            aux_loss_weight: f32, z_loss_weight: f32, eps_norm: f32, mlp_act: String,
-            moe_aux_free: bool, logit_cap: f32, canon_k: usize, attn_gate: u8,
-            use_embed_norm: bool, mtp_weight: f32,
-        }
-        #[derive(Deserialize)]
-        struct LegacyQuantV41 {
-            version: String, bits: u8, cfg: LegacyCfgV41, wte: QMat,
-            embed_norm_gamma: Option<Vec<f32>>, ln_f_gamma: Option<Vec<f32>>,
-            lm_head: Option<QMat>, layers: Vec<QLayer>,
-        }
-        if let Ok(lq) = bincode::deserialize::<LegacyQuantV41>(&bytes) {
-            if lq.version == "4.1-gpt-q8" || lq.version == "4.1-gpt-q4" {
-                let c = &lq.cfg;
-                let cfg = ModelConfig {
-                    vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
-                    n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
-                    inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
-                    tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
-                    z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
-                    moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap, canon_k: c.canon_k,
-                    attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm, mtp_weight: c.mtp_weight,
-                    rope_scale: 1.0, rope_interp: false,
-                };
-                let mut qm = QuantizedModel {
-                    version: lq.version, bits: lq.bits, cfg, wte: lq.wte,
-                    embed_norm_gamma: lq.embed_norm_gamma, ln_f_gamma: lq.ln_f_gamma,
-                    lm_head: lq.lm_head, layers: lq.layers, rope_cos: Vec::new(), rope_sin: Vec::new(),
-                };
-                qm.build_rope();
-                println!("Loaded quantized model {} ({}, migrated, {:.2} KB = {:.3} MB)",
-                    fp, qm.version, bytes.len() as f64 / 1024.0, bytes.len() as f64 / 1_048_576.0);
-                return Some(qm);
-            }
-        }
-        // Legacy 4.0-gpt-q8/q4 (pre-removal wire format): migrate if U-Net
-        // skip / value+x0 residuals / sliding-window were off, else reject.
-        #[derive(Deserialize)]
-        #[allow(dead_code)] // legacy wire format
-        struct LegacyCfgV4 {
-            vocab_size: usize, n_embd: usize, n_head: usize, n_kv_head: usize, n_layer: usize,
-            block_size: usize, n_experts: usize, top_k: usize, inner_dim: usize,
-            use_rmsnorm_gamma: bool, use_qk_norm: bool, tie_weights: bool, router_grad: bool,
-            aux_loss_weight: f32, z_loss_weight: f32, eps_norm: f32, mlp_act: String,
-            use_value_residual: bool, use_x0_residual: bool, moe_aux_free: bool, logit_cap: f32,
-            canon_k: usize, attn_gate: u8, use_unet_skip: bool, use_embed_norm: bool,
-            attn_window: usize, global_every: usize, mtp_weight: f32,
-        }
-        #[derive(Deserialize)]
-        #[allow(dead_code)] // legacy wire format
-        struct LegacyQLayerV4 {
-            ln1_gamma: Option<Vec<f32>>, wq: QMat, wk: QMat, wv: QMat, wo: QMat,
-            q_norm_gamma: Option<Vec<f32>>, k_norm_gamma: Option<Vec<f32>>, ln2_gamma: Option<Vec<f32>>,
-            v_res_logit: Option<f32>, x0_alpha: Option<f32>, unet_beta: Option<f32>,
-            canon1_w: Option<Vec<f32>>, canon2_w: Option<Vec<f32>>,
-            attn_gate_w: Option<QMat>, attn_gate_b: Option<Vec<f32>>,
-            moe_router: Option<QMat>, router_bias: Vec<f32>,
-            fc1: Vec<QMat>, gate: Vec<QMat>, fc2: Vec<QMat>,
-        }
-        #[derive(Deserialize)]
-        #[allow(dead_code)] // legacy wire format
-        struct LegacyQuantV4 {
-            version: String, bits: u8, cfg: LegacyCfgV4, wte: QMat,
-            embed_norm_gamma: Option<Vec<f32>>, ln_f_gamma: Option<Vec<f32>>,
-            lm_head: Option<QMat>, layers: Vec<LegacyQLayerV4>,
-        }
-        if let Ok(lq) = bincode::deserialize::<LegacyQuantV4>(&bytes) {
-            if lq.version == "4.0-gpt-q8" || lq.version == "4.0-gpt-q4" {
-                let c = &lq.cfg;
-                let mut on = Vec::new();
-                if c.use_value_residual { on.push("valueResidual"); }
-                if c.use_x0_residual { on.push("x0Residual"); }
-                if c.use_unet_skip { on.push("unetSkip"); }
-                if c.attn_window > 0 { on.push("attnWindow"); }
-                if !on.is_empty() {
-                    panic!(
-                        "Quantized checkpoint {} uses removed feature(s) {} (U-Net skip, value/x0 residuals and sliding-window attention were removed). Re-quantize from a retrained model, or use an older gpt-rust build.",
-                        fp, on.join(", ")
-                    );
-                }
-                let cfg = ModelConfig {
-                    vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
-                    n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
-                    inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
-                    tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
-                    z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
-                    moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
-                    canon_k: c.canon_k, attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm,
-                    mtp_weight: c.mtp_weight, rope_scale: 1.0, rope_interp: false,
-                };
-                let layers = lq.layers.into_iter().map(|l| QLayer {
-                    ln1_gamma: l.ln1_gamma, wq: l.wq, wk: l.wk, wv: l.wv, wo: l.wo,
-                    q_norm_gamma: l.q_norm_gamma, k_norm_gamma: l.k_norm_gamma, ln2_gamma: l.ln2_gamma,
-                    canon1_w: l.canon1_w, canon2_w: l.canon2_w,
-                    attn_gate_w: l.attn_gate_w, attn_gate_b: l.attn_gate_b,
-                    moe_router: l.moe_router, router_bias: l.router_bias,
-                    fc1: l.fc1, gate: l.gate, fc2: l.fc2,
-                }).collect();
-                let mut qm = QuantizedModel {
-                    version: lq.version, bits: lq.bits, cfg, wte: lq.wte,
-                    embed_norm_gamma: lq.embed_norm_gamma, ln_f_gamma: lq.ln_f_gamma,
-                    lm_head: lq.lm_head, layers, rope_cos: Vec::new(), rope_sin: Vec::new(),
-                };
-                qm.build_rope();
-                println!(
-                    "Loaded quantized model {} ({}, migrated, {:.2} KB = {:.3} MB)",
-                    fp, qm.version, bytes.len() as f64 / 1024.0, bytes.len() as f64 / 1_048_576.0
-                );
-                return Some(qm);
-            }
-        }
-        // Fallback: legacy 3.0-gpt-q8 / 3.0-gpt-q4 wire format
-        #[derive(Deserialize)]
-        #[allow(dead_code)] // legacy wire format
-        struct LegacyCfgV3 {
-            vocab_size: usize, n_embd: usize, n_head: usize, n_kv_head: usize, n_layer: usize,
-            block_size: usize, n_experts: usize, top_k: usize, inner_dim: usize,
-            use_rmsnorm_gamma: bool, use_qk_norm: bool, tie_weights: bool, router_grad: bool,
-            aux_loss_weight: f32, z_loss_weight: f32, eps_norm: f32, mlp_act: String,
-            use_value_residual: bool, use_x0_residual: bool, moe_aux_free: bool, logit_cap: f32,
-        }
-        #[derive(Deserialize)]
-        #[allow(dead_code)] // legacy wire format
-        struct LegacyQLayerV3 {
-            ln1_gamma: Option<Vec<f32>>, wq: QMat, wk: QMat, wv: QMat, wo: QMat,
-            q_norm_gamma: Option<Vec<f32>>, k_norm_gamma: Option<Vec<f32>>, ln2_gamma: Option<Vec<f32>>,
-            v_res_logit: Option<f32>, x0_alpha: Option<f32>, moe_router: Option<QMat>,
-            router_bias: Vec<f32>, fc1: Vec<QMat>, gate: Vec<QMat>, fc2: Vec<QMat>,
-        }
-        #[derive(Deserialize)]
-        #[allow(dead_code)] // legacy wire format
-        struct LegacyQuantV3 {
-            version: String, bits: u8, cfg: LegacyCfgV3, wte: QMat,
-            ln_f_gamma: Option<Vec<f32>>, lm_head: Option<QMat>, layers: Vec<LegacyQLayerV3>,
-        }
-        let lq: LegacyQuantV3 = bincode::deserialize(&bytes).ok()?;
-        if lq.version != "3.0-gpt-q8" && lq.version != "3.0-gpt-q4" { return None; }
-        if lq.cfg.use_value_residual || lq.cfg.use_x0_residual {
-            panic!(
-                "Quantized checkpoint {} uses removed feature(s) valueResidual/x0Residual. Re-quantize from a retrained model, or use an older gpt-rust build.",
-                fp
-            );
-        }
-        let c = lq.cfg;
-        let cfg = ModelConfig {
-            vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
-            n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
-            inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
-            tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
-            z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act,
-            moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
-            canon_k: 0, attn_gate: 0, use_embed_norm: false, mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
-        };
-        let layers = lq.layers.into_iter().map(|l| QLayer {
-            ln1_gamma: l.ln1_gamma, wq: l.wq, wk: l.wk, wv: l.wv, wo: l.wo,
-            q_norm_gamma: l.q_norm_gamma, k_norm_gamma: l.k_norm_gamma, ln2_gamma: l.ln2_gamma,
-            canon1_w: None, canon2_w: None, attn_gate_w: None, attn_gate_b: None,
-            moe_router: l.moe_router, router_bias: l.router_bias, fc1: l.fc1, gate: l.gate, fc2: l.fc2,
-        }).collect();
-        let mut qm = QuantizedModel {
-            version: lq.version, bits: lq.bits, cfg, wte: lq.wte, embed_norm_gamma: None,
-            ln_f_gamma: lq.ln_f_gamma, lm_head: lq.lm_head, layers,
-            rope_cos: Vec::new(), rope_sin: Vec::new(),
-        };
         qm.build_rope();
         println!(
             "Loaded quantized model {} ({}, {:.2} KB = {:.3} MB)",
-            fp, qm.version, bytes.len() as f64 / 1024.0, bytes.len() as f64 / 1_048_576.0
+            fp, qm.version,
+            bytes.len() as f64 / 1024.0,
+            bytes.len() as f64 / 1_048_576.0
         );
         Some(qm)
     }

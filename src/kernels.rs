@@ -2284,7 +2284,7 @@ unsafe fn rmsnorm_bwd_avx512(x:&[f32],gamma:Option<&[f32]>,rstd:&[f32],dout:&[f3
  let inv_cols=1.0/cols as f32;
  for r in 0..rows { let off=r*cols; let xp=x.as_ptr().add(off); let dp=dout.as_ptr().add(off); let dxp=dx.as_mut_ptr().add(off); let ir=rstd[r];
   let vir=_mm512_set1_ps(ir);
-  let mut dot=0.0f32;
+  let dot;
   if let Some(gm)=gamma { let gp=gm.as_ptr();
    let mut s0=_mm512_setzero_ps(); let mut j=0;
    if let Some(dg)=dgamma.as_deref_mut() { let dgp=dg.as_mut_ptr();

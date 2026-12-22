@@ -104,9 +104,54 @@ $BIN train-tokenizer \
 ```
 
 Suggested `--vocabSize`:
-- Tiny dataset (< 150 KB): `256`
-- Medium dataset (150 KB – 2 MB): `256` – `512`
+- Tiny dataset (< 150 KB): `320`
+- Medium dataset (150 KB – 2 MB): `384` – `512`
 - Larger dataset (> 2 MB): `512` – `2048`
+
+The minimum is `258`: IDs `0..=255` are reserved for every possible byte,
+`256` is `<BOS>`, and `257` is `<EOS>`. Learned BPE merges start at `258`.
+This byte fallback makes encoding lossless for unseen UTF-8 (for example
+Slovak diacritics or emoji absent from the training corpus). Ordinary
+`encode` treats literal `<BOS>` / `<EOS>` text as bytes; special tokens are
+only parsed by the explicit `encode_with_special_tokens` API, and merges never
+cross a special-token boundary. Old format-v1 tokenizer JSON still loads, but
+encoding a byte absent from its original corpus now errors instead of silently
+dropping it — retrain the tokenizer to get byte fallback.
+
+Register custom special tokens (for reasoning, tool calls, tool results, …)
+when training the tokenizer:
+
+```bash
+$BIN train-tokenizer \
+  --trainingFile=data.txt \
+  --tokenizer=tok.json \
+  --vocabSize=768 \
+  --specialTokens='<think>,</think>,<tool_call>,</tool_call>,<tool_result>,</tool_result>'
+```
+
+`<BOS>` and `<EOS>` are always IDs `256` and `257`; custom specials follow in
+the order listed, then learned merges. The flag is comma-separated and can be
+repeated, so special-token names cannot contain commas. Put the literal
+markers in your training lines — dataset encoding, inference prompts and RL
+prompts parse registered specials into their single IDs, BPE merges never cross
+them, and normal decoding renders custom specials (only BOS/EOS are skipped),
+so generated `<tool_call>…</tool_call>` markup stays visible. In Rust,
+`BpeTokenizer::train_with_special_tokens(...)` does the same at training time,
+and `register_special_token(name)` appends one to an existing tokenizer
+(idempotently) — do that before training a model, since an existing checkpoint
+has no embedding row for a newly appended ID.
+
+New tokenizers default to syntax-aware boundary pre-tokenization
+(`--preTokenizer=syntax`): BPE merges never cross word/identifier, number,
+whitespace, punctuation, or special-token boundaries; a single leading space
+may join the following word/number, symbol runs such as `=>` stay together,
+decimal/date-like numbers stay together, and structured chunks keep trailing
+`(`, `=`, `,` or `)` (`tool(`, `arg=`, `value)`). `--preTokenizer=boundary`
+is the stricter variant (digit runs capped at 3, punctuation single), and
+`--preTokenizer=none` is legacy whole-segment BPE, mainly for A/B comparisons. The choice is stored
+in tokenizer JSON (`pre_tokenizer`) and applied automatically on load. See
+[examples/tokenizer_ab](examples/tokenizer_ab/RESULTS.md) for the measured
+tradeoff on synthetic tool-calling data.
 
 *(If `--tokenizer=tok.json` does not exist yet during `train`, `gpt-rust` will train one automatically — calling `train-tokenizer` explicitly keeps it reusable and predictable.)*
 
@@ -232,7 +277,7 @@ $BIN train \
 $BIN quantize --loadCheckpoint=model.bin --savePath=model_q8.bin --bits=8
 $BIN quantize --loadCheckpoint=model.bin --savePath=model_q4.bin --bits=4
 ```
-- Accepts FP32 checkpoints (`v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `4.0-gpt`, `4.1-gpt`; legacy ones only if removed features were off).
+- Accepts current FP32 checkpoints (`5.0-gpt` only; legacy formats were dropped).
 - Training-only Multi-Token Prediction (`--mtpWeight`) weights are automatically omitted from quantized files (**0 bytes overhead** at deployment).
 
 ### Evaluate
@@ -277,7 +322,7 @@ $BIN inference \
 - **Periodic saves:** add `--saveEvery=500` to emit `my_v4_step500.bin`, `my_v4_step1000.bin`, etc.
 - **Control verbosity:** `--logEvery=50` (training log interval), `--evalEvery=200` (`0` = auto ~5 evals during training + final).
 - **Disable final save** (for quick experiments): `--saveOnComplete=false`.
-- **Backward compatibility:** `eval`, `inference`, and `quantize` load `v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `3.0-gpt-q8|q4`, `4.0-gpt`, `4.0-gpt-q8|q4` (only if removed features were off), `4.1-gpt` / `4.1-gpt-q8|q4` (default RoPE; still the save format then), and `4.2-gpt` / `4.2-gpt-q8|q4` (non-default `--ropeScale`/`--ropeInterp`).
+- **Checkpoint format:** only the current `5.0-gpt` FP32 format and `5.0-gpt-q8|q4` quantized formats load. Legacy checkpoint loaders (≤ `4.2-gpt`) were dropped.
 - **Resume training** from an existing FP32 checkpoint: pass `--loadCheckpoint=my_v4_step500.bin` alongside your `train` command.
 
 ---
@@ -379,7 +424,9 @@ Measured numbers and 1M-context limits: see OPTIMIZATION-RL.md.
 |---|---|---|
 | `--trainingFile` | `input.txt` | Path to training/eval text file |
 | `--tokenizer` | `./tokenizer.json` | Path to tokenizer JSON |
-| `--vocabSize` | `512` | Target vocabulary size for `train-tokenizer` |
+| `--vocabSize` | `512` | Target vocabulary size for `train-tokenizer` (minimum 258) |
+| `--specialTokens` | *(none)* | Comma-separated custom special tokens to register, e.g. `<think>,</think>,<tool_call>,</tool_call>`; repeatable |
+| `--preTokenizer` | `syntax` | `syntax` (default), `boundary` for stricter boundaries, `none` for legacy whole-segment BPE |
 | `--savePath` | `./gpt_checkpoint.bin` | Output path for `train` or `quantize` |
 | `--loadCheckpoint` | `""` | Input checkpoint path for `eval`, `inference`, `quantize`, or resume |
 | `--saveEvery` | `0` | Save intermediate checkpoint every N steps (`0` = off) |
@@ -404,7 +451,7 @@ Measured numbers and 1M-context limits: see OPTIMIZATION-RL.md.
 - **Check your subcommand spelling:** an unrecognized subcommand falls back to `train`. Always spell `train-tokenizer`, `train`, `eval`, `quantize`, or `inference` accurately.
 - **`--top_k` vs `--sampleTopK`:** `--top_k` is the number of active MoE experts per token. Use `--sampleTopK` for generation sampling.
 - **Avoid `--attnGate=full` unless experimenting:** `--attnGate=head` matched its quality (`3.2000` vs `3.2011`) with fewer parameters and faster decoding.
-- **Removed features:** U-Net skip, value/x0 residuals and sliding-window attention were removed after ablation; their flags no longer exist and old checkpoints that enabled them are rejected with a clear message (checkpoints with them off migrate; new saves are `4.1-gpt` / `4.1-gpt-q8|q4`).
+- **Removed features:** U-Net skip, value/x0 residuals and sliding-window attention were removed after ablation; their flags no longer exist. Legacy checkpoints (≤ `4.2-gpt`) no longer load; new saves are `5.0-gpt` / `5.0-gpt-q8|q4`.
 - **Use aligned widths (`--n_embd=64`, `128`, …):** widths like `48` are slower due to non-64-byte SIMD/cacheline alignment.
 - **Tokenizer mismatch:** if you train a new model on new data, use its matching `tok.json` for `eval` and `inference`.
 - **On small datasets (`< ~500 KB`):** prefer **Preset B** (`4L64 Dense`) over MoE. On larger corpora (`~1 MB+`), **Preset A** (`2L64 MoE 1+7`) pulls ahead.
@@ -430,4 +477,4 @@ GPT_SIMD=avx2   cargo test --release
 GPT_SIMD=scalar cargo test --release
 ```
 
-All 17 tests (SIMD GEMMs, Q8/Q4 quantization kernels, BPE exactness, v1–v4 gradient checks, KV-cache parity, fused-vs-legacy + Q8-KV decode, chunked-prefill parity, RoPE scaling tables) pass.
+All 25 tests (SIMD GEMMs, Q8/Q4 quantization kernels, BPE exactness, v1–v4 gradient checks, KV-cache parity, fused-vs-legacy + Q8-KV decode, chunked-prefill parity, RoPE scaling tables) pass.

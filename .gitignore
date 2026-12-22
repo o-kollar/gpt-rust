@@ -8,3 +8,6 @@ __pycache__/
 examples/grpo_budget/train.txt
 examples/grpo_budget/heldout.txt
 examples/grpo_budget/tok.json
+examples/tokenizer_ab/train.txt
+examples/tokenizer_ab/heldout.txt
+examples/tokenizer_ab/tok_*.json

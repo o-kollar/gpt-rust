@@ -99,11 +99,14 @@ pub fn reward_contains(generated: &str, reference: &str) -> f32 {
     hit as f32 / words.len() as f32
 }
 /// Tool-calling reward: 0.45 correct tool + 0.45 arg-pair F1 + 0.10 exact call.
-/// Parses `CALL name(k=v,...)`; format alone earns at most the arg/tool parts it gets right.
+/// Parses `CALL name(k=v,...)` or `<tool_call>name(k=v,...)</tool_call>`;
+/// format alone earns at most the arg/tool parts it gets right.
 pub fn reward_tool(generated: &str, reference: &str) -> f32 {
     fn parse(s: &str) -> Option<(String, Vec<String>)> {
         let s = s.trim().lines().next().unwrap_or("").trim();
-        let rest = s.strip_prefix("CALL ")?;
+        let rest = s
+            .strip_prefix("CALL ")
+            .or_else(|| s.strip_prefix("<tool_call>").map(|r| r.strip_suffix("</tool_call>").unwrap_or(r)))?;
         let open = rest.find('(')?;
         let close = rest.rfind(')')?;
         if close < open { return None; }
@@ -203,7 +206,7 @@ fn eval_greedy(
     let mut examples = Vec::new();
     for (prompt, reference) in prompts {
         let mut pt = vec![tok.bos_id];
-        pt.extend(tok.encode(prompt));
+        pt.extend(tok.encode_with_special_tokens(prompt));
         let (seq, _) = sample_one(model, tok, &pt, cfg, ws, rng, true);
         let text = tok.decode(&seq[pt.len()..]);
         tot_r += rf(&text, reference);
@@ -230,7 +233,7 @@ fn eval_sampled(
     let (mut tot_r, mut tot_len, mut n_exact, mut n_fmt, mut n) = (0.0f32, 0.0f32, 0usize, 0usize, 0usize);
     for (prompt, reference) in prompts.iter().take(64) {
         let mut pt = vec![tok.bos_id];
-        pt.extend(tok.encode(prompt));
+        pt.extend(tok.encode_with_special_tokens(prompt));
         for _ in 0..4 {
             let (seq, _) = sample_one(model, tok, &pt, cfg, ws, &mut rng, false);
             let text = tok.decode(&seq[pt.len()..]);
@@ -321,7 +324,7 @@ pub fn run_rl(
         for _ in 0..cfg.prompts_per_step {
             let (prompt, reference) = &train_pairs[rng.gen_range(0..train_pairs.len())];
             let mut pt = vec![tok.bos_id];
-            pt.extend(tok.encode(prompt));
+            pt.extend(tok.encode_with_special_tokens(prompt));
             let start = comps.len();
             for _ in 0..cfg.group {
                 let (seq, logps) = sample_one(model, tok, &pt, cfg, &mut ws, &mut rng, false);

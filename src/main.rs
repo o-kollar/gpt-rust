@@ -38,7 +38,7 @@ use std::env;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
-use tokenizer::BpeTokenizer;
+use tokenizer::{BpeTokenizer, PreTokenizer};
 
 // ============================================================================
 // CLI CONFIGURATION
@@ -114,6 +114,8 @@ struct Config {
     training_file: String,
     tokenizer_path: String,
     target_vocab_size: usize,
+    special_tokens: Vec<String>,
+    pre_tokenizer: String,
     // Checkpoint & Logging
     save_path: String,
     load_checkpoint: String,
@@ -192,6 +194,8 @@ impl Config {
             training_file: "input.txt".to_string(),
             tokenizer_path: "./tokenizer.json".to_string(),
             target_vocab_size: 512,
+            special_tokens: Vec::new(),
+            pre_tokenizer: "syntax".to_string(),
             save_path: "./gpt_checkpoint.bin".to_string(),
             load_checkpoint: String::new(),
             save_every: 0,
@@ -295,6 +299,14 @@ impl Config {
                     "targetvocabsize" | "target_vocab_size" | "vocabsize" | "vocab_size" => {
                         c.target_vocab_size = val.parse().unwrap_or(c.target_vocab_size)
                     }
+                    "specialtokens" | "special_tokens" | "specialtoken" | "special_token" => {
+                        // Comma-separated; repeat the flag to add more.
+                        // Token names therefore cannot contain commas.
+                        c.special_tokens.extend(
+                            val.split(',').map(|name| name.trim().to_string()).filter(|name| !name.is_empty()),
+                        )
+                    }
+                    "pretokenizer" | "pre_tokenizer" => c.pre_tokenizer = val.to_lowercase(),
                     "savepath" | "save_path" => c.save_path = val.to_string(),
                     "loadcheckpoint" | "load_checkpoint" => c.load_checkpoint = val.to_string(),
                     "saveevery" | "save_every" => c.save_every = val.parse().unwrap_or(c.save_every),
@@ -367,7 +379,7 @@ fn build_dataset(text: &str, tokenizer: BpeTokenizer, val_split: f32, stream_mod
         for (li, line) in lines.iter().enumerate() {
             let mut toks = Vec::with_capacity(line.len() + 2);
             toks.push(tokenizer.bos_id);
-            toks.extend(tokenizer.encode(line));
+            toks.extend(tokenizer.encode_with_special_tokens(line));
             toks.push(tokenizer.eos_id);
             if li < split_line {
                 stream_train.extend_from_slice(&toks);
@@ -383,7 +395,7 @@ fn build_dataset(text: &str, tokenizer: BpeTokenizer, val_split: f32, stream_mod
             let line = lines[di];
             let mut toks = Vec::with_capacity(line.len() + 2);
             toks.push(tokenizer.bos_id);
-            toks.extend(tokenizer.encode(line));
+            toks.extend(tokenizer.encode_with_special_tokens(line));
             toks.push(tokenizer.eos_id);
             if pos < n_val {
                 val_bytes += line.len() + 1;
@@ -541,12 +553,18 @@ fn run_train_tokenizer(config: &Config) {
         std::process::exit(1);
     }
     let text = fs::read_to_string(&config.training_file).expect("Failed to read training file");
-    let tokenizer = BpeTokenizer::train(&text, config.target_vocab_size);
+    let special_refs: Vec<&str> = config.special_tokens.iter().map(|name| name.as_str()).collect();
+    let tokenizer = BpeTokenizer::train_with_options(
+        &text,
+        config.target_vocab_size,
+        &special_refs,
+        PreTokenizer::parse(&config.pre_tokenizer),
+    );
     tokenizer.save(&config.tokenizer_path);
 
     println!("\n--- encoding examples ---");
     for line in text.lines().filter(|l| !l.trim().is_empty()).take(5) {
-        let ids = tokenizer.encode(line.trim());
+        let ids = tokenizer.encode_with_special_tokens(line.trim());
         let decoded = tokenizer.decode(&ids);
         println!("  \"{}\" -> {} tokens -> \"{}\"", line.trim(), ids.len(), decoded);
     }
@@ -961,7 +979,7 @@ fn generate_samples_q(
     let has_prompt = !config.prompt.is_empty();
     let prompt_tokens: Vec<usize> = if has_prompt {
         let mut toks = vec![tokenizer.bos_id];
-        toks.extend(tokenizer.encode(&config.prompt));
+        toks.extend(tokenizer.encode_with_special_tokens(&config.prompt));
         toks
     } else {
         vec![]
@@ -1141,7 +1159,7 @@ fn generate_samples(
     let has_prompt = !config.prompt.is_empty();
     let prompt_tokens: Vec<usize> = if has_prompt {
         let mut toks = vec![tokenizer.bos_id];
-        toks.extend(tokenizer.encode(&config.prompt));
+        toks.extend(tokenizer.encode_with_special_tokens(&config.prompt));
         toks
     } else {
         vec![]
@@ -1305,7 +1323,7 @@ fn bench_token_stream(config: &Config, vocab: usize, need: usize) -> Vec<usize> 
         let mut out = Vec::with_capacity(need + 1024);
         for line in text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
             out.push(tok.bos_id);
-            out.extend(tok.encode(line));
+            out.extend(tok.encode_with_special_tokens(line));
             out.push(tok.eos_id);
             if out.len() >= need { break; }
         }
@@ -1436,7 +1454,7 @@ fn run_bench_ctx(config: &Config) {
         let mut next = argmax(&lf);
         let (mut max_d, mut sum_d, mut agree) = (0.0f32, 0.0f64, 0usize);
         let mut pairs = 0usize;
-        let mut cmp = |a: &[f32], b: &[f32], max_d: &mut f32, sum_d: &mut f64| {
+        let cmp = |a: &[f32], b: &[f32], max_d: &mut f32, sum_d: &mut f64| {
             for (x, y) in a.iter().zip(b.iter()) {
                 let d = (x - y).abs();
                 if d > *max_d { *max_d = d; }
@@ -1535,7 +1553,7 @@ fn main() {
             println!("              --warmup=0.05 --decayFrac=0.2 --beta1=0.9 --beta2=0.98 --wd=0.01 --gradClip=1.0 --stream=false");
             println!("  Quantize:   --loadCheckpoint=ckpt.bin --savePath=ckpt_q8.bin --bits=8|4");
             println!("  Eval/Data:  --trainingFile=input.txt --valSplit=0.05 --evalEvery=0 --seed=42");
-            println!("  Tokenizer:  --tokenizerPath=./tokenizer.json --vocabSize=512");
+            println!("  Tokenizer:  --tokenizerPath=./tokenizer.json --vocabSize=512 --specialTokens=<think>,</think>,<tool_call>,</tool_call> --preTokenizer=syntax|boundary|none");
             println!("  Inference:  --temperature=0.5 --sampleTopK=0 --topP=1.0 --numSamples=20 --genLength=0 --prompt=\"\"");
             println!("  Long ctx:   --kvCache=f32|q8|both --fusedAttn=true|false (env GPT_FUSED_ATTN=0) --prefillChunk=256 (1=decode-only)");
             println!("              --ropeScale=1.0 (NTK-aware theta scaling) --ropeInterp=false (position interpolation) --ctxSize=0 (override block_size on load)");

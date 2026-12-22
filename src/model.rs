@@ -14,7 +14,7 @@
 //   • Optional weight tying (lm_head = wte^T)
 //   • Configurable SwiGLU hidden multiplier (4.0 vs 2.67, rounded to 16)
 //   • Proper scaled initialization + GPT-2 residual scaling (1/sqrt(2*n_layer))
-//   • Legacy v1.0-gpt checkpoint loader + v2.0-gpt checkpoint save/load
+//   • Single current checkpoint format (5.0-gpt); legacy formats dropped
 // ============================================================================
 
 use crate::kernels::*;
@@ -83,24 +83,11 @@ impl ModelConfig {
     pub fn group_size(&self) -> usize {
         self.n_head / self.n_kv_head
     }
-    pub fn is_dense(&self) -> bool {
-        self.n_experts == 1 && self.top_k == 0
-    }
     pub fn n_sparse(&self) -> usize {
         self.n_experts.saturating_sub(1)
     }
     pub fn is_relu2(&self) -> bool {
         self.mlp_act == "relu2"
-    }
-    #[inline]
-    pub fn is_v4(&self) -> bool {
-        self.canon_k > 0
-            || self.attn_gate > 0
-            || self.use_embed_norm
-            || self.mtp_weight > 0.0
-    }
-    pub fn rope_is_default(&self) -> bool {
-        self.rope_scale == 1.0 && !self.rope_interp
     }
     /// Effective RoPE theta base under NTK-aware scaling.
     pub fn rope_theta(&self) -> f32 {
@@ -175,7 +162,7 @@ pub fn build_rope_tables(c: &ModelConfig) -> (Vec<f32>, Vec<f32>) {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-pub struct CheckpointV4 {
+pub struct Checkpoint {
     pub version: String,
     pub metadata: Option<String>,
     pub optimizer_step: usize,
@@ -186,211 +173,6 @@ pub struct CheckpointV4 {
     pub router_bias: Vec<Vec<f32>>,
 }
 
-
-// Exact legacy v4.1-gpt wire format (ModelConfig before rope_scale/rope_interp).
-// New saves with default RoPE stay 4.1; non-default RoPE saves as 4.2-gpt.
-#[derive(Serialize, Deserialize, Clone)]
-struct LegacyModelConfigV41 {
-    vocab_size: usize, n_embd: usize, n_head: usize, n_kv_head: usize, n_layer: usize,
-    block_size: usize, n_experts: usize, top_k: usize, inner_dim: usize,
-    use_rmsnorm_gamma: bool, use_qk_norm: bool, tie_weights: bool, router_grad: bool,
-    aux_loss_weight: f32, z_loss_weight: f32, eps_norm: f32, mlp_act: String,
-    moe_aux_free: bool, logit_cap: f32, canon_k: usize, attn_gate: u8,
-    use_embed_norm: bool, mtp_weight: f32,
-}
-impl From<&ModelConfig> for LegacyModelConfigV41 {
-    fn from(c: &ModelConfig) -> Self {
-        Self { vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
-            n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
-            inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
-            tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
-            z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
-            moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap, canon_k: c.canon_k,
-            attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm, mtp_weight: c.mtp_weight }
-    }
-}
-impl From<&LegacyModelConfigV41> for ModelConfig {
-    fn from(c: &LegacyModelConfigV41) -> Self {
-        Self { vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
-            n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
-            inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
-            tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
-            z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
-            moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap, canon_k: c.canon_k,
-            attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm, mtp_weight: c.mtp_weight, rope_scale: 1.0, rope_interp: false }
-    }
-}
-#[derive(Serialize, Deserialize, Clone)]
-struct LegacyCheckpointV41 {
-    version: String, metadata: Option<String>, optimizer_step: usize,
-    config: LegacyModelConfigV41, param_data: Vec<f32>, param_m: Vec<f32>,
-    param_v: Vec<f32>, router_bias: Vec<Vec<f32>>,
-}
-
-// Exact legacy v4.0-gpt wire format (bincode is positional!). Kept only so
-// checkpoints saved before U-Net skip / value+x0 residuals / sliding-window
-// attention were removed can be migrated (features off) or rejected clearly
-// (features on). New checkpoints are written as 4.1-gpt.
-#[derive(Serialize, Deserialize, Clone)]
-#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
-struct LegacyModelConfigV4 {
-    vocab_size: usize,
-    n_embd: usize,
-    n_head: usize,
-    n_kv_head: usize,
-    n_layer: usize,
-    block_size: usize,
-    n_experts: usize,
-    top_k: usize,
-    inner_dim: usize,
-    use_rmsnorm_gamma: bool,
-    use_qk_norm: bool,
-    tie_weights: bool,
-    router_grad: bool,
-    aux_loss_weight: f32,
-    z_loss_weight: f32,
-    eps_norm: f32,
-    mlp_act: String,
-    use_value_residual: bool,
-    use_x0_residual: bool,
-    moe_aux_free: bool,
-    logit_cap: f32,
-    canon_k: usize,
-    attn_gate: u8,
-    use_unet_skip: bool,
-    use_embed_norm: bool,
-    attn_window: usize,
-    global_every: usize,
-    mtp_weight: f32,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
-struct LegacyCheckpointV4 {
-    version: String,
-    metadata: Option<String>,
-    optimizer_step: usize,
-    config: LegacyModelConfigV4,
-    param_data: Vec<f32>,
-    param_m: Vec<f32>,
-    param_v: Vec<f32>,
-    router_bias: Vec<Vec<f32>>,
-}
-
-fn reject_removed_features(fp: &str, value_residual: bool, x0_residual: bool, unet_skip: bool, attn_window: usize) {
-    let mut on = Vec::new();
-    if value_residual { on.push("valueResidual"); }
-    if x0_residual { on.push("x0Residual"); }
-    if unet_skip { on.push("unetSkip"); }
-    if attn_window > 0 { on.push("attnWindow"); }
-    if !on.is_empty() {
-        panic!(
-            "Checkpoint {} uses removed feature(s) {} (U-Net skip, value/x0 residuals and sliding-window attention were removed after ablation showed no benefit). Retrain, or load it with an older gpt-rust build.",
-            fp,
-            on.join(", ")
-        );
-    }
-}
-
-// Exact legacy v3.0-gpt wire format (bincode is positional!)
-#[derive(Serialize, Deserialize, Clone)]
-#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
-struct LegacyModelConfigV3 {
-    vocab_size: usize,
-    n_embd: usize,
-    n_head: usize,
-    n_kv_head: usize,
-    n_layer: usize,
-    block_size: usize,
-    n_experts: usize,
-    top_k: usize,
-    inner_dim: usize,
-    use_rmsnorm_gamma: bool,
-    use_qk_norm: bool,
-    tie_weights: bool,
-    router_grad: bool,
-    aux_loss_weight: f32,
-    z_loss_weight: f32,
-    eps_norm: f32,
-    mlp_act: String,
-    use_value_residual: bool,
-    use_x0_residual: bool,
-    moe_aux_free: bool,
-    logit_cap: f32,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
-struct LegacyCheckpointV3 {
-    version: String,
-    metadata: Option<String>,
-    optimizer_step: usize,
-    config: LegacyModelConfigV3,
-    param_data: Vec<f32>,
-    param_m: Vec<f32>,
-    param_v: Vec<f32>,
-    router_bias: Vec<Vec<f32>>,
-}
-
-// Exact legacy v2.0-gpt wire format (bincode is positional!)
-#[derive(Serialize, Deserialize, Clone)]
-#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
-struct LegacyModelConfigV2 {
-    vocab_size: usize,
-    n_embd: usize,
-    n_head: usize,
-    n_kv_head: usize,
-    n_layer: usize,
-    block_size: usize,
-    n_experts: usize,
-    top_k: usize,
-    inner_dim: usize,
-    use_rmsnorm_gamma: bool,
-    use_qk_norm: bool,
-    tie_weights: bool,
-    router_grad: bool,
-    aux_loss_weight: f32,
-    z_loss_weight: f32,
-    eps_norm: f32,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
-struct LegacyCheckpointV2 {
-    version: String,
-    metadata: Option<String>,
-    optimizer_step: usize,
-    config: LegacyModelConfigV2,
-    param_data: Vec<f32>,
-    param_m: Vec<f32>,
-    param_v: Vec<f32>,
-}
-
-// Legacy v1.0-gpt checkpoint format for backward compatibility
-#[derive(Serialize, Deserialize, Clone)]
-#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
-struct LegacyCheckpointV1 {
-    version: String,
-    metadata: Option<String>,
-    optimizer_step: usize,
-    config: LegacyCheckpointConfigV1,
-    param_data: Vec<f32>,
-    param_m: Vec<f32>,
-    param_v: Vec<f32>,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-#[allow(dead_code)] // legacy wire format: fields parsed for compat/rejection only
-struct LegacyCheckpointConfigV1 {
-    vocab_size: usize,
-    n_embd: usize,
-    n_head: usize,
-    n_kv_head: usize,
-    n_layer: usize,
-    block_size: usize,
-    n_experts: usize,
-    top_k: usize,
-}
 
 // ============================================================================
 // CONTIGUOUS PARAMETER LAYOUT
@@ -1123,7 +905,6 @@ pub struct PgLoss<'a> {
 pub struct StepLoss {
     pub ce_loss: f32,
     pub aux_loss: f32,
-    pub z_loss: f32,
     pub total_loss: f32,
 }
 
@@ -1295,7 +1076,7 @@ impl GPT {
         let n_seqs = seq_offsets.len() - 1;
         debug_assert_eq!(seq_offsets[n_seqs], t_tot);
         if t_tot == 0 {
-            return StepLoss { ce_loss: 0.0, aux_loss: 0.0, z_loss: 0.0, total_loss: 0.0 };
+            return StepLoss { ce_loss: 0.0, aux_loss: 0.0, total_loss: 0.0 };
         }
 
         let c = &self.cfg;
@@ -2225,7 +2006,6 @@ impl GPT {
         StepLoss {
             ce_loss,
             aux_loss,
-            z_loss,
             total_loss,
         }
     }
@@ -2927,7 +2707,8 @@ impl GPT {
     }
 
     // ------------------------------------------------------------------
-    // CHECKPOINT SAVE / LOAD (v2.0 + legacy v1.0-gpt reader!)
+    // CHECKPOINT SAVE / LOAD (single current format: 5.0-gpt)
+    // Legacy checkpoint formats (<= 4.2-gpt) are no longer supported.
     // ------------------------------------------------------------------
 
     pub fn save_checkpoint(&self, fp: &str, meta: serde_json::Value, step: usize, opt: &AdamW) {
@@ -2940,300 +2721,41 @@ impl GPT {
             param_m.extend_from_slice(&opt.m[off..off + len]);
             param_v.extend_from_slice(&opt.v[off..off + len]);
         }
-        let is_v4 = self.cfg.is_v4() || !self.cfg.rope_is_default();
-        let is_v3 = self.cfg.is_relu2() || self.cfg.moe_aux_free || self.cfg.logit_cap > 0.0 || self.cfg.n_experts == 1;
-        let bytes = if is_v4 && !self.cfg.rope_is_default() {
-            let cp = CheckpointV4 {
-                version: "4.2-gpt".to_string(),
-                metadata: Some(serde_json::to_string(&meta).unwrap_or_default()),
-                optimizer_step: step,
-                config: self.cfg.clone(),
-                param_data,
-                param_m,
-                param_v,
-                router_bias: self.router_bias.clone(),
-            };
-            bincode::serialize(&cp).unwrap()
-        } else if is_v4 {
-            // Default RoPE: keep exact 4.1 wire format for older builds.
-            let cp = LegacyCheckpointV41 {
-                version: "4.1-gpt".to_string(),
-                metadata: Some(serde_json::to_string(&meta).unwrap_or_default()),
-                optimizer_step: step,
-                config: LegacyModelConfigV41::from(&self.cfg),
-                param_data,
-                param_m,
-                param_v,
-                router_bias: self.router_bias.clone(),
-            };
-            bincode::serialize(&cp).unwrap()
-        } else if is_v3 {
-            let c = &self.cfg;
-            let cp = LegacyCheckpointV3 {
-                version: "3.0-gpt".to_string(),
-                metadata: Some(serde_json::to_string(&meta).unwrap_or_default()),
-                optimizer_step: step,
-                config: LegacyModelConfigV3 {
-                    vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
-                    n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
-                    inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
-                    tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
-                    z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
-                    use_value_residual: false, use_x0_residual: false,
-                    moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
-                },
-                param_data,
-                param_m,
-                param_v,
-                router_bias: self.router_bias.clone(),
-            };
-            bincode::serialize(&cp).unwrap()
-        } else {
-            let c = &self.cfg;
-            let cp = LegacyCheckpointV2 {
-                version: "2.0-gpt".to_string(),
-                metadata: Some(serde_json::to_string(&meta).unwrap_or_default()),
-                optimizer_step: step,
-                config: LegacyModelConfigV2 {
-                    vocab_size: c.vocab_size,
-                    n_embd: c.n_embd,
-                    n_head: c.n_head,
-                    n_kv_head: c.n_kv_head,
-                    n_layer: c.n_layer,
-                    block_size: c.block_size,
-                    n_experts: c.n_experts,
-                    top_k: c.top_k,
-                    inner_dim: c.inner_dim,
-                    use_rmsnorm_gamma: c.use_rmsnorm_gamma,
-                    use_qk_norm: c.use_qk_norm,
-                    tie_weights: c.tie_weights,
-                    router_grad: c.router_grad,
-                    aux_loss_weight: c.aux_loss_weight,
-                    z_loss_weight: c.z_loss_weight,
-                    eps_norm: c.eps_norm,
-                },
-                param_data,
-                param_m,
-                param_v,
-            };
-            bincode::serialize(&cp).unwrap()
+        let cp = Checkpoint {
+            version: "5.0-gpt".to_string(),
+            metadata: Some(serde_json::to_string(&meta).unwrap_or_default()),
+            optimizer_step: step,
+            config: self.cfg.clone(),
+            param_data,
+            param_m,
+            param_v,
+            router_bias: self.router_bias.clone(),
         };
-        let ver = if is_v4 && !self.cfg.rope_is_default() { "4.2-gpt" } else if is_v4 { "4.1-gpt" } else if is_v3 { "3.0-gpt" } else { "2.0-gpt" };
+        let bytes = bincode::serialize(&cp).unwrap();
         fs::write(fp, &bytes).unwrap();
-        println!("Saved checkpoint to {} ({}, {:.2} MB)", fp, ver, bytes.len() as f64 / 1_048_576.0);
+        println!("Saved checkpoint to {} (5.0-gpt, {:.2} MB)", fp, bytes.len() as f64 / 1_048_576.0);
     }
 
     pub fn load_checkpoint_file(fp: &str, smart_init_unused: bool) -> (Self, AdamW, usize) {
         let bytes = fs::read(fp).unwrap_or_else(|e| panic!("Cannot read checkpoint {}: {}", fp, e));
-        // Try current v4.2 first (config carries rope_scale/rope_interp)
-        if let Ok(cp) = bincode::deserialize::<CheckpointV4>(&bytes) {
-            if cp.version == "4.2-gpt" {
-                let mut dummy_rng = rand::thread_rng();
-                let mut model = GPT::new(cp.config.clone(), smart_init_unused, &mut dummy_rng);
-                let mut opt = AdamW::new(model.layout.total, 0.001, 0.9, 0.95, 0.0);
-                let mut src_off = 0usize;
-                for &(off, len, _) in &model.layout.wd_spans {
-                    model.params[off..off + len].copy_from_slice(&cp.param_data[src_off..src_off + len]);
-                    opt.m[off..off + len].copy_from_slice(&cp.param_m[src_off..src_off + len]);
-                    opt.v[off..off + len].copy_from_slice(&cp.param_v[src_off..src_off + len]);
-                    src_off += len;
-                }
-                if cp.router_bias.len() == model.router_bias.len() {
-                    for (dst, src) in model.router_bias.iter_mut().zip(cp.router_bias.iter()) {
-                        if dst.len() == src.len() { dst.copy_from_slice(src); }
-                    }
-                }
-                opt.t = cp.optimizer_step;
-                println!(
-                    "Loaded checkpoint {} (v4.2-gpt, {} params, step {}, {:.2} MB)",
-                    fp, src_off, cp.optimizer_step, bytes.len() as f64 / 1_048_576.0
-                );
-                return (model, opt, cp.optimizer_step);
-            }
-        }
-        // Legacy v4.1-gpt (pre-RoPE-scaling config): migrate with rope defaults.
-        if let Ok(cp) = bincode::deserialize::<LegacyCheckpointV41>(&bytes) {
-            if cp.version == "4.1-gpt" {
-                let cfg = ModelConfig::from(&cp.config);
-                let mut dummy_rng = rand::thread_rng();
-                let mut model = GPT::new(cfg, smart_init_unused, &mut dummy_rng);
-                let mut opt = AdamW::new(model.layout.total, 0.001, 0.9, 0.95, 0.0);
-                let mut src_off = 0usize;
-                for &(off, len, _) in &model.layout.wd_spans {
-                    model.params[off..off + len].copy_from_slice(&cp.param_data[src_off..src_off + len]);
-                    opt.m[off..off + len].copy_from_slice(&cp.param_m[src_off..src_off + len]);
-                    opt.v[off..off + len].copy_from_slice(&cp.param_v[src_off..src_off + len]);
-                    src_off += len;
-                }
-                if cp.router_bias.len() == model.router_bias.len() {
-                    for (dst, src) in model.router_bias.iter_mut().zip(cp.router_bias.iter()) {
-                        if dst.len() == src.len() { dst.copy_from_slice(src); }
-                    }
-                }
-                opt.t = cp.optimizer_step;
-                println!(
-                    "Loaded checkpoint {} (v4.1-gpt migrated, {} params, step {}, {:.2} MB)",
-                    fp, src_off, cp.optimizer_step, bytes.len() as f64 / 1_048_576.0
-                );
-                return (model, opt, cp.optimizer_step);
-            }
-        }
-
-        // Legacy v4.0-gpt (pre-removal wire format): migrate if the removed
-        // features were off, reject clearly if they were on.
-        if let Ok(cp) = bincode::deserialize::<LegacyCheckpointV4>(&bytes) {
-            if cp.version == "4.0-gpt" {
-                let c = &cp.config;
-                reject_removed_features(fp, c.use_value_residual, c.use_x0_residual, c.use_unet_skip, c.attn_window);
-                let cfg = ModelConfig {
-                    vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
-                    n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
-                    inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
-                    tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
-                    z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
-                    moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
-                    canon_k: c.canon_k, attn_gate: c.attn_gate, use_embed_norm: c.use_embed_norm,
-                    mtp_weight: c.mtp_weight, rope_scale: 1.0, rope_interp: false,
-                };
-                let mut dummy_rng = rand::thread_rng();
-                let mut model = GPT::new(cfg, smart_init_unused, &mut dummy_rng);
-                let mut opt = AdamW::new(model.layout.total, 0.001, 0.9, 0.95, 0.0);
-                let mut src_off = 0usize;
-                for &(off, len, _) in &model.layout.wd_spans {
-                    model.params[off..off + len].copy_from_slice(&cp.param_data[src_off..src_off + len]);
-                    opt.m[off..off + len].copy_from_slice(&cp.param_m[src_off..src_off + len]);
-                    opt.v[off..off + len].copy_from_slice(&cp.param_v[src_off..src_off + len]);
-                    src_off += len;
-                }
-                if cp.router_bias.len() == model.router_bias.len() {
-                    for (dst, src) in model.router_bias.iter_mut().zip(cp.router_bias.iter()) {
-                        if dst.len() == src.len() { dst.copy_from_slice(src); }
-                    }
-                }
-                opt.t = cp.optimizer_step;
-                println!(
-                    "Loaded checkpoint {} (v4.0-gpt migrated, {} params, step {}, {:.2} MB)",
-                    fp, src_off, cp.optimizer_step, bytes.len() as f64 / 1_048_576.0
-                );
-                return (model, opt, cp.optimizer_step);
-            }
-        }
-        // Try legacy v3.0-gpt
-        if let Ok(cp) = bincode::deserialize::<LegacyCheckpointV3>(&bytes) {
-            if cp.version == "3.0-gpt" {
-                let c = &cp.config;
-                reject_removed_features(fp, c.use_value_residual, c.use_x0_residual, false, 0);
-                let cfg = ModelConfig {
-                    vocab_size: c.vocab_size, n_embd: c.n_embd, n_head: c.n_head, n_kv_head: c.n_kv_head,
-                    n_layer: c.n_layer, block_size: c.block_size, n_experts: c.n_experts, top_k: c.top_k,
-                    inner_dim: c.inner_dim, use_rmsnorm_gamma: c.use_rmsnorm_gamma, use_qk_norm: c.use_qk_norm,
-                    tie_weights: c.tie_weights, router_grad: c.router_grad, aux_loss_weight: c.aux_loss_weight,
-                    z_loss_weight: c.z_loss_weight, eps_norm: c.eps_norm, mlp_act: c.mlp_act.clone(),
-                    moe_aux_free: c.moe_aux_free, logit_cap: c.logit_cap,
-                    canon_k: 0, attn_gate: 0, use_embed_norm: false, mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
-                };
-                let mut dummy_rng = rand::thread_rng();
-                let mut model = GPT::new(cfg, smart_init_unused, &mut dummy_rng);
-                let mut opt = AdamW::new(model.layout.total, 0.001, 0.9, 0.95, 0.0);
-                let mut src_off = 0usize;
-                for &(off, len, _) in &model.layout.wd_spans {
-                    model.params[off..off + len].copy_from_slice(&cp.param_data[src_off..src_off + len]);
-                    opt.m[off..off + len].copy_from_slice(&cp.param_m[src_off..src_off + len]);
-                    opt.v[off..off + len].copy_from_slice(&cp.param_v[src_off..src_off + len]);
-                    src_off += len;
-                }
-                if cp.router_bias.len() == model.router_bias.len() {
-                    for (dst, src) in model.router_bias.iter_mut().zip(cp.router_bias.iter()) {
-                        if dst.len() == src.len() { dst.copy_from_slice(src); }
-                    }
-                }
-                opt.t = cp.optimizer_step;
-                println!(
-                    "Loaded checkpoint {} (v3.0-gpt, {} params, step {}, {:.2} MB)",
-                    fp, src_off, cp.optimizer_step, bytes.len() as f64 / 1_048_576.0
-                );
-                return (model, opt, cp.optimizer_step);
-            }
-        }
-        // Try legacy v2.0-gpt (positional wire format without v3 fields)
-        if let Ok(cp) = bincode::deserialize::<LegacyCheckpointV2>(&bytes) {
-            if cp.version == "2.0-gpt" {
-                let c = &cp.config;
-                let cfg = ModelConfig {
-                    vocab_size: c.vocab_size,
-                    n_embd: c.n_embd,
-                    n_head: c.n_head,
-                    n_kv_head: c.n_kv_head,
-                    n_layer: c.n_layer,
-                    block_size: c.block_size,
-                    n_experts: c.n_experts,
-                    top_k: c.top_k,
-                    inner_dim: c.inner_dim,
-                    use_rmsnorm_gamma: c.use_rmsnorm_gamma,
-                    use_qk_norm: c.use_qk_norm,
-                    tie_weights: c.tie_weights,
-                    router_grad: c.router_grad,
-                    aux_loss_weight: c.aux_loss_weight,
-                    z_loss_weight: c.z_loss_weight,
-                    eps_norm: c.eps_norm,
-                    mlp_act: "swiglu".to_string(),
-                    moe_aux_free: false,
-                    logit_cap: 0.0,
-                    canon_k: 0,
-                    attn_gate: 0,
-                    use_embed_norm: false,
-                    mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
-                };
-                let mut dummy_rng = rand::thread_rng();
-                let mut model = GPT::new(cfg, smart_init_unused, &mut dummy_rng);
-                let mut opt = AdamW::new(model.layout.total, 0.001, 0.9, 0.95, 0.0);
-                let mut src_off = 0usize;
-                for &(off, len, _) in &model.layout.wd_spans {
-                    model.params[off..off + len].copy_from_slice(&cp.param_data[src_off..src_off + len]);
-                    opt.m[off..off + len].copy_from_slice(&cp.param_m[src_off..src_off + len]);
-                    opt.v[off..off + len].copy_from_slice(&cp.param_v[src_off..src_off + len]);
-                    src_off += len;
-                }
-                opt.t = cp.optimizer_step;
-                println!(
-                    "Loaded checkpoint {} (v2.0-gpt, {} params, step {}, {:.2} MB)",
-                    fp, src_off, cp.optimizer_step, bytes.len() as f64 / 1_048_576.0
-                );
-                return (model, opt, cp.optimizer_step);
-            }
-        }
-        // Fallback: legacy v1.0-gpt checkpoint!
-        let cp: LegacyCheckpointV1 = bincode::deserialize(&bytes)
-            .unwrap_or_else(|e| panic!("Unsupported checkpoint format in {}: {}", fp, e));
-        let c = &cp.config;
-        let cfg = ModelConfig {
-            vocab_size: c.vocab_size,
-            n_embd: c.n_embd,
-            n_head: c.n_head,
-            n_kv_head: c.n_kv_head,
-            n_layer: c.n_layer,
-            block_size: c.block_size,
-            n_experts: c.n_experts,
-            top_k: c.top_k,
-            inner_dim: 4 * c.n_embd,
-            use_rmsnorm_gamma: false,
-            use_qk_norm: false,
-            tie_weights: false,
-            router_grad: true,
-            aux_loss_weight: 0.01,
-            z_loss_weight: 0.0,
-            eps_norm: 1e-5,
-            mlp_act: "swiglu".to_string(),
-            moe_aux_free: false,
-            logit_cap: 0.0,
-            canon_k: 0,
-            attn_gate: 0,
-            use_embed_norm: false,
-            mtp_weight: 0.0, rope_scale: 1.0, rope_interp: false,
-        };
+        let cp: Checkpoint = bincode::deserialize(&bytes).unwrap_or_else(|e| {
+            panic!(
+                "Unsupported checkpoint format in {}: {}. Only 5.0-gpt checkpoints are supported; legacy formats were dropped.",
+                fp, e
+            )
+        });
+        assert_eq!(
+            cp.version, "5.0-gpt",
+            "Unsupported checkpoint version {:?} in {}: only 5.0-gpt is supported; legacy formats were dropped.",
+            cp.version, fp
+        );
         let mut dummy_rng = rand::thread_rng();
-        let mut model = GPT::new(cfg, false, &mut dummy_rng);
-        let mut opt = AdamW::new(model.layout.total, 0.001, 0.85, 0.99, 0.0);
+        let mut model = GPT::new(cp.config.clone(), smart_init_unused, &mut dummy_rng);
+        let mut opt = AdamW::new(model.layout.total, 0.001, 0.9, 0.95, 0.0);
+        let total = model.total_params();
+        assert_eq!(cp.param_data.len(), total, "checkpoint param count mismatch in {}", fp);
+        assert_eq!(cp.param_m.len(), total, "checkpoint optimizer m count mismatch in {}", fp);
+        assert_eq!(cp.param_v.len(), total, "checkpoint optimizer v count mismatch in {}", fp);
         let mut src_off = 0usize;
         for &(off, len, _) in &model.layout.wd_spans {
             model.params[off..off + len].copy_from_slice(&cp.param_data[src_off..src_off + len]);
@@ -3241,9 +2763,14 @@ impl GPT {
             opt.v[off..off + len].copy_from_slice(&cp.param_v[src_off..src_off + len]);
             src_off += len;
         }
+        if cp.router_bias.len() == model.router_bias.len() {
+            for (dst, src) in model.router_bias.iter_mut().zip(cp.router_bias.iter()) {
+                if dst.len() == src.len() { dst.copy_from_slice(src); }
+            }
+        }
         opt.t = cp.optimizer_step;
         println!(
-            "Loaded legacy checkpoint {} (v1.0-gpt, {} params, step {}, {:.2} MB)",
+            "Loaded checkpoint {} (5.0-gpt, {} params, step {}, {:.2} MB)",
             fp, src_off, cp.optimizer_step, bytes.len() as f64 / 1_048_576.0
         );
         (model, opt, cp.optimizer_step)
