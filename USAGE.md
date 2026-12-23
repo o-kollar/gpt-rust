@@ -340,6 +340,35 @@ All flags use **`--key=value`** syntax (with an `=` sign — do not use spaces).
 | `quantize` | Convert an FP32 checkpoint to standalone Q8 or Q4 |
 | `inference` | Fast KV-cache text generation (FP32 / Q8 / Q4) |
 | `bench-ctx` | Long-context bench: prefill/decode tok/s at ctx 512–4096, Q8-KV drift (`--kvCache=both`), CE by position bucket (`--benchEval=true`) |
+| `audio-train` | Train voice -> tool-call model (mel prefix embeddings; see Audio below) |
+| `audio-eval` | Evaluate audio model on val + held-out splits of a manifest |
+| `audio-infer` | One wav file -> predicted `CALL tool(args)` |
+
+### Audio commands (voice -> tool call)
+
+Spoken command in, tool call out. Hand-written WAV decode + FFT + log-mel
+(80 bins, 25 fps, CMVN) in `src/mel.rs`; mel frames are projected into
+prefix embeddings the decoder attends to before generating
+`CALL tool(args)`. No extra dependencies; inference is the binary plus
+checkpoint + projection file. Audio code is inert unless these subcommands
+are used — text training/inference are unchanged.
+
+```bash
+# Train (manifest: JSONL with split/text/call/lang/voice/wav; see example)
+$BIN audio-train --manifest=data/manifest.jsonl --steps=5000 --batch=16 \
+  --lr=0.003 --ckpt=audio_model.bin --proj=audio_proj.bin
+# Evaluate val + held-out
+$BIN audio-eval --manifest=data/manifest.jsonl \
+  --ckpt=audio_model.bin --proj=audio_proj.bin
+# Infer one wav (any sample rate/channels; resampled to 16 kHz mono)
+$BIN audio-infer --wav=command.wav --ckpt=audio_model.bin --proj=audio_proj.bin
+```
+
+Defaults: `--manifest=data/manifest.jsonl`, `--ckpt=audio_model.bin`,
+`--proj=audio_proj.bin`, `--steps=3000`, `--batch=16`, `--lr=0.003`.
+Model shape is fixed in `src/audio.rs` (embd128, 4 layers, byte vocab 260).
+Full example with synthetic EN/SK data generation and measured accuracy:
+[examples/audio_tools](examples/audio_tools/RESULTS.md).
 
 ### Model Architecture
 | Flag | Default | Description |

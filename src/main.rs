@@ -23,7 +23,9 @@
 //   • Deterministic held-out validation split + CE / PPL / BPB metrics
 // ============================================================================
 
+mod audio;
 mod kernels;
+mod mel;
 mod model;
 mod quant;
 mod rl;
@@ -1520,6 +1522,9 @@ fn main() {
     }
 
     match config.command.as_str() {
+        "audio-train" | "audio-eval" | "audio-infer" => {
+            audio::run(&std::env::args().collect::<Vec<_>>())
+        }
         "train-tokenizer" | "train_tokenizer" | "bpe" => run_train_tokenizer(&config),
         "train" => run_train(&config),
         "rl" | "grpo" | "train-rl" => run_rl_cmd(&config),

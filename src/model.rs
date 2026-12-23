@@ -920,6 +920,14 @@ pub struct GPT {
     pub rope_cos: Vec<f32>,
     pub rope_sin: Vec<f32>,
     pub router_bias: Vec<Vec<f32>>,
+    // Audio-prefix hooks (empty = disabled, plain text model).
+    // prefix_emb: [t_tot * n_embd] embeddings replacing token lookup where
+    // prefix_mask[t] is true; d_prefix receives their gradients after
+    // forward_backward. loss_mask: empty = loss everywhere, else per-token.
+    pub prefix_emb: Vec<f32>,
+    pub prefix_mask: Vec<bool>,
+    pub d_prefix: Vec<f32>,
+    pub loss_mask: Vec<bool>,
 }
 
 impl GPT {
@@ -1006,6 +1014,8 @@ impl GPT {
         let router_bias = (0..cfg.n_layer).map(|_| vec![0.0f32; ns]).collect();
         Self {
             cfg, layout, params, grads, rope_cos, rope_sin, router_bias,
+            prefix_emb: Vec::new(), prefix_mask: Vec::new(),
+            d_prefix: Vec::new(), loss_mask: Vec::new(),
         }
     }
 
@@ -1134,22 +1144,37 @@ impl GPT {
             ws.layers[0].x_in.ensure_len(t_tot * d);
             if c.use_embed_norm {
                 for t in 0..t_tot {
-                    let tok = input_tokens[t];
-                    ws.emb_raw[t * d..(t + 1) * d].copy_from_slice(&wte[tok * d..(tok + 1) * d]);
+                    if self.prefix_mask.get(t).copied().unwrap_or(false) {
+                        ws.emb_raw[t * d..(t + 1) * d]
+                            .copy_from_slice(&self.prefix_emb[t * d..(t + 1) * d]);
+                    } else {
+                        let tok = input_tokens[t];
+                        ws.emb_raw[t * d..(t + 1) * d].copy_from_slice(&wte[tok * d..(tok + 1) * d]);
+                    }
                 }
                 let eg = self.layout.embed_norm_gamma.map(|s| s.slice(&self.params));
                 rmsnorm_fwd(&ws.emb_raw[..t_tot * d], eg, &mut ws.layers[0].x_in[..t_tot * d], &mut ws.emb_rstd[..t_tot], t_tot, d, c.eps_norm);
             } else {
                 for t in 0..t_tot {
-                    let tok = input_tokens[t];
-                    let src = &wte[tok * d..(tok + 1) * d];
-                    ws.layers[0].x_in[t * d..(t + 1) * d].copy_from_slice(src);
+                    if self.prefix_mask.get(t).copied().unwrap_or(false) {
+                        ws.layers[0].x_in[t * d..(t + 1) * d]
+                            .copy_from_slice(&self.prefix_emb[t * d..(t + 1) * d]);
+                    } else {
+                        let tok = input_tokens[t];
+                        let src = &wte[tok * d..(tok + 1) * d];
+                        ws.layers[0].x_in[t * d..(t + 1) * d].copy_from_slice(src);
+                    }
                 }
             }
         } else {
             for t in 0..t_tot {
-                let tok = input_tokens[t];
-                ws.x_final[t * d..(t + 1) * d].copy_from_slice(&wte[tok * d..(tok + 1) * d]);
+                if self.prefix_mask.get(t).copied().unwrap_or(false) {
+                    ws.x_final[t * d..(t + 1) * d]
+                        .copy_from_slice(&self.prefix_emb[t * d..(t + 1) * d]);
+                } else {
+                    let tok = input_tokens[t];
+                    ws.x_final[t * d..(t + 1) * d].copy_from_slice(&wte[tok * d..(tok + 1) * d]);
+                }
             }
         }
         let use_relu2 = c.is_relu2();
@@ -1523,6 +1548,28 @@ impl GPT {
                 }
             }
             pg_loss
+        } else if self.loss_mask.len() == t_tot {
+            // Masked CE (audio-prefix training): loss only where loss_mask,
+            // normalized by masked count. Unmasked rows get zero gradient.
+            let n_masked = self.loss_mask.iter().filter(|&&m| m).count().max(1);
+            let scale = grad_scale / n_masked as f32;
+            let mut total = 0.0f32;
+            for t in 0..t_tot {
+                let row = &mut ws.logits[t * v_size..(t + 1) * v_size];
+                if !self.loss_mask[t] {
+                    row.fill(0.0);
+                    continue;
+                }
+                let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0f32;
+                for v in row.iter_mut() { *v = (*v - mx).exp(); sum += *v; }
+                let tgt = targets[t];
+                total += sum.ln() + mx - (row[tgt].ln() + mx);
+                let inv = scale / sum;
+                for v in row.iter_mut() { *v *= inv; }
+                row[tgt] -= scale;
+            }
+            total / n_masked as f32
         } else {
             softmax_ce_fwd_bwd_inplace(&mut ws.logits[..t_tot * v_size], targets, t_tot, v_size, inv_t_scale) / grad_scale
         };
@@ -1997,8 +2044,15 @@ impl GPT {
         } else {
             &ws.d_x[..t_tot * d]
         };
+        if self.prefix_mask.len() == t_tot {
+            self.d_prefix.clear();
+            self.d_prefix.extend_from_slice(d_emb_slice);
+        }
         let dwte = self.layout.wte.slice_mut(&mut self.grads);
         for t in 0..t_tot {
+            if self.prefix_mask.get(t).copied().unwrap_or(false) {
+                continue; // gradient goes to d_prefix, not token embedding
+            }
             let tok = input_tokens[t];
             vec_add_inplace(&mut dwte[tok * d..(tok + 1) * d], &d_emb_slice[t * d..(t + 1) * d]);
         }
@@ -2258,6 +2312,29 @@ impl GPT {
         kv_cache: &mut KvCache,
         ws: &'a mut Workspace,
     ) -> &'a [f32] {
+        self.decode_step_inner(Some(token), None, pos, kv_cache, ws)
+    }
+
+    /// Decode one position from a raw embedding (audio prefix frame)
+    /// instead of a token id. Same KV-cache path as decode_step.
+    pub fn decode_step_embedding<'a>(
+        &self,
+        emb: &[f32],
+        pos: usize,
+        kv_cache: &mut KvCache,
+        ws: &'a mut Workspace,
+    ) -> &'a [f32] {
+        self.decode_step_inner(None, Some(emb), pos, kv_cache, ws)
+    }
+
+    fn decode_step_inner<'a>(
+        &self,
+        token: Option<usize>,
+        emb: Option<&[f32]>,
+        pos: usize,
+        kv_cache: &mut KvCache,
+        ws: &'a mut Workspace,
+    ) -> &'a [f32] {
         let c = &self.cfg;
         debug_assert!(pos < c.block_size);
         let d = c.n_embd;
@@ -2300,7 +2377,11 @@ impl GPT {
         let canon_k = c.canon_k;
         let attn_gate_mode = c.attn_gate;
         let wte = self.layout.wte.slice(&self.params);
-        ws.inf_x[..d].copy_from_slice(&wte[token * d..(token + 1) * d]);
+        if let Some(e) = emb {
+            ws.inf_x[..d].copy_from_slice(&e[..d]);
+        } else {
+            ws.inf_x[..d].copy_from_slice(&wte[token.unwrap() * d..(token.unwrap() + 1) * d]);
+        }
         if c.use_embed_norm {
             rmsnorm_fwd(&ws.inf_x[..d], self.layout.embed_norm_gamma.map(|s| s.slice(&self.params)), &mut ws.inf_proj[..d], &mut ws.inf_rstd[..1], 1, d, c.eps_norm);
             ws.inf_x[..d].copy_from_slice(&ws.inf_proj[..d]);
@@ -3089,6 +3170,8 @@ mod tests {
                     rope_cos: model.rope_cos.clone(),
                     rope_sin: model.rope_sin.clone(),
                     router_bias: model.router_bias.clone(),
+                    prefix_emb: Vec::new(), prefix_mask: Vec::new(),
+                    d_prefix: Vec::new(), loss_mask: Vec::new(),
                 };
                 m_copy.params[idx] = orig + eps;
                 let lp = eval_total(&mut m_copy);
@@ -3175,6 +3258,8 @@ mod tests {
                     rope_cos: model.rope_cos.clone(),
                     rope_sin: model.rope_sin.clone(),
                     router_bias: model.router_bias.clone(),
+                    prefix_emb: Vec::new(), prefix_mask: Vec::new(),
+                    d_prefix: Vec::new(), loss_mask: Vec::new(),
                 };
                 m_copy.params[idx] += eps;
                 let lp = eval_total(&mut m_copy);
@@ -3244,6 +3329,8 @@ mod tests {
                 rope_cos: model.rope_cos.clone(),
                 rope_sin: model.rope_sin.clone(),
                 router_bias: model.router_bias.clone(),
+                prefix_emb: Vec::new(), prefix_mask: Vec::new(),
+                d_prefix: Vec::new(), loss_mask: Vec::new(),
             };
             let mut w2 = Workspace::new(&cfg);
             m2.params[idx] = orig + eps;
@@ -3372,6 +3459,8 @@ mod tests {
                         rope_cos: model.rope_cos.clone(),
                         rope_sin: model.rope_sin.clone(),
                         router_bias: model.router_bias.clone(),
+                        prefix_emb: Vec::new(), prefix_mask: Vec::new(),
+                        d_prefix: Vec::new(), loss_mask: Vec::new(),
                     };
                     m_copy.params[idx] += eps;
                     let lp = eval_total(&mut m_copy);

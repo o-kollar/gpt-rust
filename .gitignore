@@ -11,3 +11,5 @@ examples/grpo_budget/tok.json
 examples/tokenizer_ab/train.txt
 examples/tokenizer_ab/heldout.txt
 examples/tokenizer_ab/tok_*.json
+examples/audio_tools/data/
+examples/audio_tools/piper/

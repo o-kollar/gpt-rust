@@ -12,6 +12,7 @@ No ML frameworks. CPU only.
 - AVX-512 kernels with runtime dispatch, parallel Muon, GQA-fused attention
 - GRPO: group sampling, group-relative advantages, PPO-clipped objective, KL penalty to a frozen reference, pluggable verifiable rewards (format / exact / contains / tool)
 - Benchmarks and honest negative results in [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md)
+- Audio input (opt-in subcommands, text path untouched): hand-written WAV decode + FFT + log-mel front-end feeding mel prefix embeddings into the same decoder — spoken command in, `CALL tool(args)` out. Proof numbers: 63.0% exact / 90.5% tool on seen phrasings, 29.0% / 46.2% held-out (unseen templates/voice) — works, not usable yet. [examples/audio_tools](examples/audio_tools/RESULTS.md)
 
 ## Quick start
 
@@ -39,6 +40,7 @@ gitignored.
 - [HOWTO.md](HOWTO.md) — architecture, feature ablations, multi-domain benchmarks
 - [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md) — optimization and GRPO notes, including negative results
 - [examples/grpo_budget](examples/grpo_budget/RESULTS.md) — GRPO example with correctness reward (`run.sh` runs the full pipeline)
+- [examples/audio_tools](examples/audio_tools/RESULTS.md) — voice -> tool call: synthetic EN/SK data, audio-prefix training, honest accuracy (`run.sh` runs the full pipeline)
 
 Note: `.cargo/config.toml` sets `target-cpu=native` for maximum speed on the build machine; remove it for portable binaries.
 
