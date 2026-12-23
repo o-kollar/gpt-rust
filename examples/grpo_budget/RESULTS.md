@@ -1,5 +1,11 @@
 # Harder GRPO task: Patterns budget two-step subtraction
 
+> Historical result (pre byte-fallback tokenizer). Reproduce caveat:
+> `run.sh` trains a vocab-33 tokenizer, but current gpt-rust enforces
+> minimum vocab 258 (256 byte tokens + BOS/EOS), so the script no longer
+> runs as-is; retraining at vocab ≥258 is unmeasured and numbers below
+> would change. Kept as the GRPO evidence record.
+
 Task: `PAY 287 BILLS 96 SAVE 57 => STEP 191 LEFT 134`
 (STEP=PAY-BILLS intermediate, LEFT=STEP-SAVE final). Reward `numeric`
 (src/rl.rs): 1.0 exact LEFT + 0.1 exact STEP + 0.05 exact format

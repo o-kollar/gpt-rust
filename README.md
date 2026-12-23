@@ -7,10 +7,10 @@ No ML frameworks. CPU only.
 ## Highlights
 
 - Lossless byte-fallback BPE: all 256 bytes plus explicit `<BOS>` / `<EOS>` plus registerable custom specials such as `<think>` / `<tool_call>`, syntax-aware boundary pre-tokenization by default (minimum vocab 258), so unseen UTF-8 round-trips instead of being dropped
-- Training and inference in one binary: `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `rl` (GRPO), `bench-ctx` (long-context bench)
+- Training and inference in one binary: `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `rl` (GRPO), `bench-ctx` (long-context bench), `audio-train`/`audio-eval`/`audio-infer` (voice -> tool call)
 - Long context (≥4k): GQA-fused online-softmax decode attention (default), optional Q8 KV cache (`--kvCache=q8`, 3.4× smaller KV, slower at this scale), chunked GEMM prefill (`--prefillChunk=256`), RoPE NTK/position-interpolation scaling (`--ropeScale`, `--ropeInterp`, `--ctxSize` override on load). Numbers + honest limits: [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md#long-context-4k-gqa-fused-decode-q8-kv-chunked-prefill-rope-scaling)
 - AVX-512 kernels with runtime dispatch, parallel Muon, GQA-fused attention
-- GRPO: group sampling, group-relative advantages, PPO-clipped objective, KL penalty to a frozen reference, pluggable verifiable rewards (format / exact / contains / tool)
+- GRPO: group sampling, group-relative advantages, PPO-clipped objective, KL penalty to a frozen reference, pluggable verifiable rewards (format / exact / contains / numeric / tool)
 - Benchmarks and honest negative results in [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md)
 - Audio input (opt-in subcommands, text path untouched): hand-written WAV decode + FFT + log-mel front-end feeding mel prefix embeddings into the same decoder — spoken command in, `CALL tool(args)` out. Proof numbers: 63.0% exact / 90.5% tool on seen phrasings, 29.0% / 46.2% held-out (unseen templates/voice) — works, not usable yet. [examples/audio_tools](examples/audio_tools/RESULTS.md)
 
@@ -39,6 +39,7 @@ gitignored.
 - [USAGE.md](USAGE.md) — practical guide: training, presets, quantization, full CLI reference
 - [HOWTO.md](HOWTO.md) — architecture, feature ablations, multi-domain benchmarks
 - [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md) — optimization and GRPO notes, including negative results
+- [examples/tokenizer_ab](examples/tokenizer_ab/RESULTS.md) — pre-tokenization A/B (none vs boundary vs syntax) on synthetic tool-calling data
 - [examples/grpo_budget](examples/grpo_budget/RESULTS.md) — GRPO example with correctness reward (`run.sh` runs the full pipeline)
 - [examples/audio_tools](examples/audio_tools/RESULTS.md) — voice -> tool call: synthetic EN/SK data, audio-prefix training, honest accuracy (`run.sh` runs the full pipeline)
 

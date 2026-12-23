@@ -11,9 +11,9 @@ generalize, compared with legacy whole-segment BPE?
 - Format: `USER ... => <tool_call>tool(args)</tool_call>`, with
   `<think>`, `</think>`, `<tool_call>`, `</tool_call>` registered as specials.
 - Same actual vocab (640), model (embd 96, 4 layers, dense, 624,768 params),
-  seed (42), batch (32), and SFT steps (2,500) for both arms. Only
+  seed (42), batch (32), and SFT steps (2,500) for all three arms. Only
   `--preTokenizer=none|boundary|syntax` differs. Vocab 640 is where boundary BPE
-  exhausts repeated pairs on this corpus, so both arms use the full vocab.
+  exhausts repeated pairs on this corpus, so all arms use the full vocab.
 - Held-out score is greedy `reward=tool` over 800 prompts
   (0.45 correct tool + 0.45 argument F1 + 0.10 exact call), evaluated with
   `rl --numSteps=0`. Reproduce with `bash examples/tokenizer_ab/run.sh`.
@@ -48,4 +48,4 @@ penalty is real; for pure prose modelling, `--preTokenizer=none` may still be
 preferable. The `syntax` variant recovers much of the compression inside the
 boundaries (symbol runs, decimal/date numbers, `tool(` / `arg=` / `value)`
 chunks): held-out tokens/doc fell from 29.96 to 25.84 while greedy reward rose
-from 0.2312 to 0.2651, so `syntax` is the default for structured data.
+from 0.2312 to 0.2651, so `syntax` is now the default pre-tokenizer.

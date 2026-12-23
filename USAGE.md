@@ -1,6 +1,6 @@
-# `gpt-rust` v4 — Usage Guide
+# `gpt-rust` — Usage Guide
 
-A practical, step-by-step guide to building, running, training, evaluating, and quantizing models with `gpt-rust` v4.
+A practical, step-by-step guide to building, running, training, evaluating, and quantizing models with `gpt-rust`.
 
 > For architecture ablations, multi-domain benchmarks, and SIMD internals, see **`HOWTO.md`**.
 
@@ -30,13 +30,16 @@ gpt-rust/
 ├── HOWTO.md                         # Architecture, ablations & benchmarks
 ├── OPTIMIZATION-RL.md               # Optimization + GRPO notes, honest negatives
 ├── Cargo.toml / Cargo.lock          # Rust dependencies & release config
-├── examples/grpo_budget/            # GRPO example: data gen, run script, results
+├── examples/                        # tokenizer_ab, grpo_budget, audio_tools
+│                                    # (each: data gen, run script, RESULTS.md)
 └── src/                             # Complete pure-Rust engine
     ├── kernels.rs                   # AVX-512/VNNI, AVX2+FMA & scalar kernels
-    ├── tokenizer.rs                 # BPE tokenizer trainer & encoder
-    ├── model.rs                     # Transformer, Muon/AdamW, checkpoint loaders
+    ├── tokenizer.rs                 # Byte-fallback BPE, specials, pre-tokenization
+    ├── model.rs                     # Transformer, Muon/AdamW, 5.0-gpt checkpoints
     ├── quant.rs                     # Q8/Q4 quantized inference engine
     ├── rl.rs                        # GRPO reinforcement learning
+    ├── mel.rs                       # Hand-written WAV/FFT/log-mel front-end
+    ├── audio.rs                     # Voice -> tool call (mel prefix embeddings)
     └── main.rs                      # CLI entry point
 ```
 
@@ -44,7 +47,7 @@ gpt-rust/
 
 ## 2. Requirements & Build
 
-- **Rust toolchain** (tested on `rustc` / `cargo` 1.85.1, edition 2021).
+- **Rust toolchain** (edition 2021; developed/tested with recent stable `rustc`/`cargo`).
 - **CPU:** x86-64 with AVX-512F/VNNI or AVX2+FMA recommended; any architecture works via the automatic scalar fallback.
 
 ```bash
@@ -205,6 +208,11 @@ $BIN inference \
 
 ## 5. Recommended Presets
 
+> Presets A–D are the measured v4-era prose/code configurations from
+> [HOWTO.md](HOWTO.md) (MoE + canon/gate, explicit flags). Current defaults
+> differ: dense MLP, embedNorm on, MTP 0.2 — see README's feature table for
+> which to enable per use (canon/gates help prose, hurt structured data).
+
 ### Preset A — General-Purpose Default (`v4 2L64 MoE 1+7`, ~322k params)
 Best quality on medium/larger corpora (~500 KB+) and **100% (150/150)** on algorithmic associative recall.
 
@@ -340,6 +348,7 @@ All flags use **`--key=value`** syntax (with an `=` sign — do not use spaces).
 | `quantize` | Convert an FP32 checkpoint to standalone Q8 or Q4 |
 | `inference` | Fast KV-cache text generation (FP32 / Q8 / Q4) |
 | `bench-ctx` | Long-context bench: prefill/decode tok/s at ctx 512–4096, Q8-KV drift (`--kvCache=both`), CE by position bucket (`--benchEval=true`) |
+| `rl` (alias `grpo`) | GRPO fine-tune from an SFT checkpoint; rewards `format\|exact\|contains\|numeric\|tool`, flags `--rlGroup/--rlEpochs/--rlClip/--rlKl/--rlTemp/--rlEvalFile/--rlAdvStd` |
 | `audio-train` | Train voice -> tool-call model (mel prefix embeddings; see Audio below) |
 | `audio-eval` | Evaluate audio model on val + held-out splits of a manifest |
 | `audio-infer` | One wav file -> predicted `CALL tool(args)` |
@@ -385,10 +394,10 @@ Full example with synthetic EN/SK data generation and measured accuracy:
 ### MLP & MoE
 | Flag | Default | Description |
 |---|---|---|
-| `--n_experts` | `4` | `1` for dense MLP; `>1` for DeepSeek-style MoE (1 shared + `N-1` sparse) |
-| `--top_k` | `2` | Active sparse experts per token (`0` for dense) |
+| `--n_experts` | `1` | `1` = dense MLP (default); `>1` for DeepSeek-style MoE (1 shared + `N-1` sparse). `--dense=true` forces dense |
+| `--top_k` | `0` | Active sparse experts per token (`0` for dense; e.g. `2` with `--n_experts=8`) |
 | `--mlpMult` | `4.0` | Inner MLP expansion factor (use `2.0` for MoE 1+7, `4.0`–`6.0` for dense) |
-| `--mlpAct` | `swiglu` | MLP activation: `swiglu` or `relu2` (recommended for v3/v4) |
+| `--mlpAct` | `swiglu` | MLP activation: `swiglu` (default) or `relu2` (used in v3/v4 prose presets) |
 | `--moeGate` | `softmax` | Router gating: `softmax` or `sigmoid` (aux-loss-free balancing) |
 | `--biasGamma` | `0.005` | Bias update rate for `sigmoid` aux-free MoE balancing |
 | `--auxLoss` | `0.01` | Load-balancing auxiliary loss weight (for `softmax` MoE) |
@@ -396,19 +405,19 @@ Full example with synthetic EN/SK data generation and measured accuracy:
 | `--routerGrad` | `true` | Enable exact router gradient flow |
 | `--smartInit` | `true` | Depth-scaled residual projection initialization |
 
-### v3 / v4 Upgrades
+### Architecture Options
 | Flag | Default | Description |
 |---|---|---|
 | `--logitCap` | `0.0` | Soft-cap final logits via `cap * tanh(z/cap)` (`0` = off) |
-| `--canonConv` | `0` | Causal depthwise Conv1d kernel size on `ln1`/`ln2` (recommended: `4`) |
-| `--attnGate` | `none` | SDPA output gate: `none`, `head` (recommended), or `full` |
-| `--embedNorm` | `false` | Pre-`x₀` RMSNorm on embeddings (recommended: `true`) |
-| `--mtpWeight` | `0.0` | Training-only 1-step lookahead (`t+2`) aux loss weight (e.g. `0.2`) |
+| `--canonConv` | `0` | Causal depthwise Conv1d kernel size on `ln1`/`ln2` (`4` helps prose, hurts structured data) |
+| `--attnGate` | `none` | SDPA output gate: `none` (default), `head` (prose), or `full` |
+| `--embedNorm` | `true` | Pre-`x₀` RMSNorm on embeddings (default on; helps both prose and structured) |
+| `--mtpWeight` | `0.2` | Training-only 1-step lookahead (`t+2`) aux loss weight (default `0.2`, zero inference cost) |
 
 ### Optimizer, Schedule & Training
 | Flag | Default | Description |
 |---|---|---|
-| `--opt` | `adamw` | Optimizer: `adamw` or `muon` (recommended for v3/v4) |
+| `--opt` | `adamw` | Optimizer: `adamw` (default) or `muon` (used in prose presets) |
 | `--lr` | `0.01` | Peak AdamW learning rate |
 | `--muonLr` | `0` | Peak Muon LR (`0` = auto `3 × --lr`) |
 | `--muonMom` | `0.95` | Muon Nesterov momentum |
@@ -416,7 +425,7 @@ Full example with synthetic EN/SK data generation and measured accuracy:
 | `--numSteps` | `1000` | Number of optimizer steps |
 | `--batchSize` | `1` | Sequences per micro-batch |
 | `--gradAccum` | `1` | Micro-batches accumulated per optimizer step |
-| `--lrSchedule` | `cosine` | Schedule: `cosine`, `linear`, or `wsd` (recommended for v4) |
+| `--lrSchedule` | `cosine` | Schedule: `cosine` (default), `linear`, or `wsd` (used in prose presets) |
 | `--warmup` | `0.05` | Fraction of steps for linear warmup |
 | `--decayFrac` | `0.20` | Final decay fraction for `wsd` (recommended: `0.25`) |
 | `--minLrRatio` | `0.1` | Floor LR as a fraction of peak LR |
@@ -427,6 +436,24 @@ Full example with synthetic EN/SK data generation and measured accuracy:
 | `--stream` | `false` | `true` for continuous text; `false` for one-doc-per-line |
 | `--seed` | random | Fixed RNG seed for reproducible runs |
 | `--threads` | `0` | Rayon thread count (`0` = auto) |
+
+### GRPO (`rl`)
+| Flag | Default | Description |
+|---|---|---|
+| `--reward` | `format` | Verifiable reward: `format`, `exact`, `contains`, `numeric`, or `tool` |
+| `--rlGroup` | `8` | Samples per prompt group |
+| `--rlEpochs` | `2` | Inner PPO epochs per step |
+| `--rlClip` | `0.2` | PPO clip epsilon |
+| `--rlKl` | `0.01` | KL-to-reference penalty weight |
+| `--rlTemp` | `1.0` | Sampling temperature |
+| `--rlMaxLen` | `24` | Max completion tokens |
+| `--rlEval` | `100` | Held-out prompts for before/after greedy eval |
+| `--rlEvalFile` | `""` | Separate held-out prompt file (never sampled for training) |
+| `--rlAdvStd` | `true` | Normalize advantages by group std (`false` = raw `r − mean`) |
+
+`rl` also uses `--loadCheckpoint` (SFT policy, required), `--tokenizer`,
+`--trainingFile` (prompts, split on `=>`), `--numSteps`, `--batchSize`
+(prompts/step), `--lr`, `--seed`, and `--savePath`.
 
 ### Long Context
 | Flag | Default | Description |
@@ -477,7 +504,7 @@ Measured numbers and 1M-context limits: see OPTIMIZATION-RL.md.
 ## 9. Choosing the Right Flags & Common Gotchas
 
 - **Always use `--key=value`:** `--temp 0.8` is ignored; write `--temp=0.8`.
-- **Check your subcommand spelling:** an unrecognized subcommand falls back to `train`. Always spell `train-tokenizer`, `train`, `eval`, `quantize`, or `inference` accurately.
+- **Check your subcommand spelling:** an unrecognized subcommand prints help (and defaults to `train` if the training file exists). Spell `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `rl`, `bench-ctx`, or `audio-train`/`audio-eval`/`audio-infer` accurately.
 - **`--top_k` vs `--sampleTopK`:** `--top_k` is the number of active MoE experts per token. Use `--sampleTopK` for generation sampling.
 - **Avoid `--attnGate=full` unless experimenting:** `--attnGate=head` matched its quality (`3.2000` vs `3.2011`) with fewer parameters and faster decoding.
 - **Removed features:** U-Net skip, value/x0 residuals and sliding-window attention were removed after ablation; their flags no longer exist. Legacy checkpoints (≤ `4.2-gpt`) no longer load; new saves are `5.0-gpt` / `5.0-gpt-q8|q4`.
@@ -506,4 +533,4 @@ GPT_SIMD=avx2   cargo test --release
 GPT_SIMD=scalar cargo test --release
 ```
 
-All 25 tests (SIMD GEMMs, Q8/Q4 quantization kernels, BPE exactness, v1–v4 gradient checks, KV-cache parity, fused-vs-legacy + Q8-KV decode, chunked-prefill parity, RoPE scaling tables) pass.
+All 31 tests (SIMD GEMMs, Q8/Q4 quantization kernels, BPE byte-fallback/specials/pre-tokenization, gradient checks, KV-cache parity, fused-vs-legacy + Q8-KV decode, chunked-prefill parity, RoPE scaling tables, WAV/FFT/log-mel) pass.

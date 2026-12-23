@@ -1,8 +1,15 @@
-# `gpt-rust` v4 — General-Purpose Frontier Transformer Engine
+# `gpt-rust` — Architecture, Ablations & Benchmarks
+
+> Historical benchmark record: the v2–v4 architecture/ablation results below
+> are as measured then and kept as evidence. Current defaults and formats
+> have since changed (dense default, embedNorm + MTP on, syntax
+> pre-tokenization, byte-fallback BPE with registrable specials, single
+> `5.0-gpt` checkpoint format, audio subcommands) — README/USAGE are the
+> current-state docs.
 
 A zero-Python, pure-Rust LLM training, evaluation, quantization, and inference engine engineered from scratch for maximum capability **per parameter, per byte, and per CPU second** across drama, narrative prose, real source code, and algorithmic retrieval tasks.
 
-v4 builds directly on v2 (hand-tuned `AVX-512F`/`AVX2+FMA`/Scalar SIMD, fast `BinaryHeap` BPE, GQA/RoPE/SwiGLU/MoE) and v3 (ReLU², DeepSeek-V3 aux-free sigmoid MoE, logit soft-capping, Muon optimizer, standalone Q8 VNNI + Q4 AVX2 quantization) with these architecture & training upgrades:
+v4 built directly on v2 (hand-tuned `AVX-512F`/`AVX2+FMA`/Scalar SIMD, fast `BinaryHeap` BPE, GQA/RoPE/SwiGLU/MoE) and v3 (ReLU², DeepSeek-V3 aux-free sigmoid MoE, logit soft-capping, Muon optimizer, standalone Q8 VNNI + Q4 AVX2 quantization) with these architecture & training upgrades:
 
 | v4 Feature | Flag | Purpose | Deployed Cost |
 |---|---|---|---|
@@ -12,13 +19,11 @@ v4 builds directly on v2 (hand-tuned `AVX-512F`/`AVX2+FMA`/Scalar SIMD, fast `Bi
 | **Multi-Token Prediction (MTP) Aux Head** | `--mtpWeight=0.2` | Training-only 1-step `t+2` lookahead head (`u = ln_f[t] + wte[tok[t+1]]`) | **0 bytes at Q8/Q4 deployment** |
 | **Warmup-Stable-Decay (WSD) + Grad Accum** | `--lrSchedule=wsd --decayFrac=0.25 --gradAccum=N` | Holds peak LR across the middle plateau before cosine annealing, accelerating phase transitions & grokking | 0 params |
 
-Checkpoint compatibility: new saves are `4.1-gpt` / `4.1-gpt-q8|q4`.
-Legacy `v1.0-gpt`, `v2.0-gpt`, `v3.0-gpt`, `3.0-gpt-q8|q4`, `4.0-gpt` and
-`4.0-gpt-q8|q4` still load **unless** they were trained with U-Net skip,
-value/x0 residuals, or sliding-window attention enabled — those three
-features were removed after ablation showed no benefit worth keeping, and
-such checkpoints are rejected with a clear message (retrain, or use an
-older build). Checkpoints with them off migrate transparently.
+Checkpoint compatibility (current): only `5.0-gpt` / `5.0-gpt-q8|q4` load.
+Legacy formats (≤ `4.2-gpt`, including the `4.1-gpt` era below) were dropped
+and are rejected with a clear message — retrain, or use an older build.
+U-Net skip, value/x0 residuals, and sliding-window attention were likewise
+removed after ablation showed no benefit worth keeping.
 
 ---
 
@@ -31,14 +36,17 @@ gpt-rust/
 ├── HOWTO.md             # This guide: architecture, ablations, benchmarks
 ├── OPTIMIZATION-RL.md   # Optimization + GRPO notes
 ├── Cargo.toml           # release: opt-level=3, lto=true, codegen-units=1, panic="abort"
-├── examples/grpo_budget/# GRPO example
+├── examples/            # tokenizer_ab, grpo_budget, audio_tools
 └── src/
     ├── kernels.rs       # AVX-512/VNNI, AVX2+FMA & scalar kernels
-    ├── tokenizer.rs     # BPE tokenizer
-    ├── model.rs         # Transformer, MTP, Canon, AttnGate, MoE, Muon, loaders
+    ├── tokenizer.rs     # Byte-fallback BPE, specials, pre-tokenization
+    ├── model.rs         # Transformer, MTP, Canon, AttnGate, MoE, Muon, 5.0-gpt
     ├── quant.rs         # Q8/Q4 quantized inference
     ├── rl.rs            # GRPO reinforcement learning
-    └── main.rs          # CLI (train-tokenizer, train, eval, quantize, inference, rl, bench-ctx)
+    ├── mel.rs           # Hand-written WAV/FFT/log-mel front-end
+    ├── audio.rs         # Voice -> tool call (mel prefix embeddings)
+    └── main.rs          # CLI (train-tokenizer, train, eval, quantize, inference,
+                         #      rl, bench-ctx, audio-train/eval/infer)
 ```
 
 ---
@@ -50,7 +58,7 @@ gpt-rust/
 # Build optimized release binary (0 warnings)
 cargo build --release
 
-# Run unit tests (incl. v1/v2/v3/v4 finite-diff grad checks + KV-cache parity)
+# Run unit tests (31: grad checks, KV-cache parity, tokenizer, mel, ...)
 # across all 3 SIMD dispatch tiers:
 cargo test --release
 GPT_SIMD=avx2 cargo test --release
@@ -198,7 +206,10 @@ Every architecture was trained identically across **four completely different do
 
 Bit-consistent to 4 decimal places across all 3 SIMD tiers.
 
-### Backward Compatibility Verified
+### Backward Compatibility Verified (historical — legacy loaders since dropped)
+
+> These formats no longer load in current builds (only `5.0-gpt` /
+> `5.0-gpt-q8|q4`); kept as the record of the v4-era verification.
 
 | Checkpoint | Format | `val_ce` | PPL |
 |---|---|---:|---:|
@@ -222,11 +233,11 @@ sample  4: [The king ]in the turn cost, because in accusation
 
 ## Complete CLI Reference
 
-- **Subcommands:** `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `bench-ctx`
+- **Subcommands:** `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `rl`, `bench-ctx`, `audio-train`, `audio-eval`, `audio-infer` (full reference: USAGE.md)
 - **Long context:** `--kvCache=f32|q8|both`, `--fusedAttn=true|false` (env `GPT_FUSED_ATTN=0`), `--prefillChunk=256`, `--ropeScale=1.0` (NTK), `--ropeInterp=false` (position interpolation), `--ctxSize=0` (override block_size on load). At embd96 L4, ctx4096: fused decode ~850 tok/s (+24% vs legacy), chunked prefill ~3.5k tok/s (2.7× decode-only), Q8 KV 1.84 MB vs 6.29 MB f32 but slower decode here (memory opt-in). Full table + RoPE/MQA results + honest 1M limits in OPTIMIZATION-RL.md.
 - **Model:** `--n_embd`, `--n_head`, `--n_kv_head`, `--n_layer`, `--blockSize`, `--rmsnormGamma`, `--qkNorm`, `--tieWeights`
 - **MoE & MLP:** `--n_experts`, `--top_k`, `--mlpMult`, `--mlpAct=swiglu|relu2`, `--moeGate=softmax|sigmoid`, `--biasGamma`, `--auxLoss`, `--zLoss`, `--routerGrad`
-- **v3/v4 Architecture:** `--logitCap`, `--canonConv=0|4`, `--attnGate=none|head|full`, `--embedNorm`, `--mtpWeight`
+- **Architecture options:** `--logitCap`, `--canonConv=0|4`, `--attnGate=none|head|full`, `--embedNorm` (default on), `--mtpWeight` (default 0.2)
 - **Optimizer & Schedule:** `--opt=adamw|muon`, `--lr`, `--muonLr` (`0` = auto `3×`), `--muonMom`, `--ema`, `--numSteps`, `--batchSize`, `--gradAccum`, `--lrSchedule=cosine|linear|wsd`, `--warmup`, `--decayFrac`, `--beta1`, `--beta2`, `--wd`, `--gradClip`, `--stream`
 - **Quantization:** `--bits=8|4` (with `quantize`), auto-detected in `eval` and `inference`
 - **Runtime Override:** `GPT_SIMD=avx512|avx2|scalar`

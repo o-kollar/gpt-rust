@@ -1,6 +1,13 @@
-# gpt-rust-opt: optimization + GRPO-lite RL
+# Optimization + GRPO-lite RL (historical report)
 
-Optimized copy of `gpt-rust-v4` (original untouched). Same CLI + checkpoint format, plus `rl` command.
+> Dated work log, kept as evidence: rounds below describe the code as it was
+> then (test counts, `4.1/4.2-gpt` checkpoints, legacy migration). Current
+> state: single `5.0-gpt` / `5.0-gpt-q8|q4` format only, legacy loaders
+> dropped, dense + embedNorm + MTP defaults, syntax pre-tokenization,
+> 31 tests, audio subcommands added. README/USAGE are current-state docs.
+
+Originally an optimized copy of `gpt-rust-v4`; merged back as the mainline
+engine, including the `rl` command.
 
 ## Benchmarks (AMD EPYC, AVX-512, 4 vCPU but ~1.5-core CPU quota; interleaved runs)
 
@@ -98,7 +105,7 @@ MoE does not help at this scale: active-matched dense wins val loss with half
 the params, faster train+inference. Even 0.59M dense nearly matches MoE4.
 Dense is now the default (n_experts=1, top_k=0); `--dense=true` forces it
 (no router/aux/z loss), MoE remains opt-in via --n_experts/--top_k.
-Old MoE checkpoints still load (config stored in checkpoint).
+Old MoE checkpoints still loaded then (config stored in checkpoint); legacy formats ≤ `4.2-gpt` have since been dropped.
 AVX-512 SwiGLU fwd/bwd: act kernels 0.686s -> 0.406s per 200 steps,
 training 47.5 -> ~44 ms/step, val identical (0.5199).
 
@@ -123,9 +130,9 @@ U-Net skip, value/x0 residuals and sliding-window attention were then
 REMOVED entirely: negligible-or-negative in both ablations (unet -0.002
 prose/+0.003 structured, residuals +0.005/+0.008 structured, window -0.055
 prose but +0.012 structured and breaks recall beyond the window).
-Flags/config/kernels deleted; new checkpoints are 4.1-gpt / 4.1-gpt-q8|q4.
-Legacy checkpoints with those features off migrate; with them on they are
-rejected with a clear message.
+Flags/config/kernels deleted; checkpoints were then 4.1-gpt / 4.1-gpt-q8|q4
+(legacy with those features off migrated, with them on rejected). Since
+superseded: only `5.0-gpt` / `5.0-gpt-q8|q4` load today.
 
 ## Long context (4k): GQA-fused decode, Q8 KV, chunked prefill, RoPE scaling
 
@@ -186,8 +193,9 @@ What changed:
   `--ropeScale=s --ropeInterp=true` = position interpolation (pos/s).
   Tables are sized `block_size`. `--ctxSize=N` overrides block_size on
   load (with optional rope flags) to extend a short-context checkpoint.
-  Checkpoints: default RoPE still saves exact `4.1-gpt`/`4.1-gpt-q8|q4`
-  wire format; non-default RoPE saves `4.2-*`; both load (4.1 migrates).
+  Checkpoints then: default RoPE saved exact `4.1-gpt`/`4.1-gpt-q8|q4`
+  wire format; non-default RoPE saved `4.2-*`; both loaded (4.1 migrated).
+  Since superseded by the single `5.0-gpt` format.
 - **MQA (`--n_kv_head=1`, config only)**: same 512-context training
   (200 steps, batch2, seed42, stream): val_ce 1.5132 vs GQA2 1.6655 —
   single short run, init/RNG stream differ with param count
