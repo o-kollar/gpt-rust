@@ -1543,7 +1543,10 @@ impl GPT {
                 for j in 0..v_size {
                     let p = row[j]*inv;
                     let mut g = -coeff * ((if j==tgt {1.0} else {0.0}) - p);
-                    if let Some(rp) = pg.ref_probs { g += pg.kl_beta * (p - rp[t*v_size+j]); }
+                    // KL only on weighted (completion) tokens, not prompt positions
+                    if adv != 0.0 {
+                        if let Some(rp) = pg.ref_probs { g += pg.kl_beta * (p - rp[t*v_size+j]); }
+                    }
                     row[j] = grad_scale * g;
                 }
             }
@@ -2132,8 +2135,15 @@ impl GPT {
         let canon_k = c.canon_k;
         let attn_gate_mode = c.attn_gate;
         for t in 0..t_tot {
-            let tok = input_tokens[t];
-            ws.inf_x[t * d..(t + 1) * d].copy_from_slice(&wte[tok * d..(tok + 1) * d]);
+            // prefix embeddings (audio/vision) replace token lookup, as in
+            // forward_backward; without this ref probs are wrong for prefix models
+            if self.prefix_mask.get(t).copied().unwrap_or(false) {
+                ws.inf_x[t * d..(t + 1) * d]
+                    .copy_from_slice(&self.prefix_emb[t * d..(t + 1) * d]);
+            } else {
+                let tok = input_tokens[t];
+                ws.inf_x[t * d..(t + 1) * d].copy_from_slice(&wte[tok * d..(tok + 1) * d]);
+            }
         }
         if c.use_embed_norm {
             ws.inf_proj.ensure_len(t_tot * d);

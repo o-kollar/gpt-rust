@@ -7,12 +7,15 @@ No ML frameworks. CPU only.
 ## Highlights
 
 - Lossless byte-fallback BPE: all 256 bytes plus explicit `<BOS>` / `<EOS>` plus registerable custom specials such as `<think>` / `<tool_call>`, syntax-aware boundary pre-tokenization by default (minimum vocab 258), so unseen UTF-8 round-trips instead of being dropped
-- Training and inference in one binary: `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `rl` (GRPO), `bench-ctx` (long-context bench), `audio-train`/`audio-eval`/`audio-infer` (voice -> tool call)
+- Training and inference in one binary: `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `rl` (GRPO), `bench-ctx` (long-context bench), `audio-train`/`audio-eval`/`audio-infer`/`audio-grpo` (voice -> tool call), `mt-*` (multi-turn text agent), `amt-*` (multi-turn audio)
 - Long context (≥4k): GQA-fused online-softmax decode attention (default), optional Q8 KV cache (`--kvCache=q8`, 3.4× smaller KV, slower at this scale), chunked GEMM prefill (`--prefillChunk=256`), RoPE NTK/position-interpolation scaling (`--ropeScale`, `--ropeInterp`, `--ctxSize` override on load). Numbers + honest limits: [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md#long-context-4k-gqa-fused-decode-q8-kv-chunked-prefill-rope-scaling)
 - AVX-512 kernels with runtime dispatch, parallel Muon, GQA-fused attention
 - GRPO: group sampling, group-relative advantages, PPO-clipped objective, KL penalty to a frozen reference, pluggable verifiable rewards (format / exact / contains / numeric / tool)
 - Benchmarks and honest negative results in [OPTIMIZATION-RL.md](OPTIMIZATION-RL.md)
 - Audio input (opt-in subcommands, text path untouched): hand-written WAV decode + FFT + log-mel front-end feeding mel prefix embeddings into the same decoder — spoken command in, `CALL tool(args)` out. Proof numbers: 63.0% exact / 90.5% tool on seen phrasings, 29.0% / 46.2% held-out (unseen templates/voice) — works, not usable yet. [examples/audio_tools](examples/audio_tools/RESULTS.md)
+- Multi-turn text agent with reasoning (`mt-train/eval/grpo/infer/sample`): dialogue history + tool results -> `<think>` state trace -> `CALL`/`ASK`/`ANSWER`, EN/SK synthetic dialogues. Think vs no-think: val turn exact 86.0% vs 70.9%, held-out 42.9% vs 30.7%, dialogue success ~2x — traces are a scratchpad for copying/comparing tool-result values. Not a usable agent yet (synthetic, gold-history eval, numeric comparison weak). [examples/multiturn](examples/multiturn/RESULTS.md)
+- Multi-turn audio (`amt-train/eval/infer`): spoken turns interleaved with text tool results, direct `CALL` per turn (no think — audio think ablation was -10.5 val). Val turn 75.4% / dialogue 60.0% (inflated: cached follow-up clips), held-out 24.6% / 6.3% honest. [examples/audio_multiturn](examples/audio_multiturn/RESULTS.md)
+- GRPO hardening: KL anchoring to frozen SFT reference is required for prefix models — unanchored GRPO collapsed held-out (vision proof 28.0% -> 21.8%; KL run 29.2%). KL gradient is masked to completion tokens and reference probs respect prefix embeddings (`eval_loss_batch`). `audio-grpo` and `mt-grpo` ship KL-on by default; both measured flat vs SFT (polishes reachable answers, does not teach new generalization).
 
 ## Quick start
 
@@ -42,6 +45,8 @@ gitignored.
 - [examples/tokenizer_ab](examples/tokenizer_ab/RESULTS.md) — pre-tokenization A/B (none vs boundary vs syntax) on synthetic tool-calling data
 - [examples/grpo_budget](examples/grpo_budget/RESULTS.md) — GRPO example with correctness reward (`run.sh` runs the full pipeline)
 - [examples/audio_tools](examples/audio_tools/RESULTS.md) — voice -> tool call: synthetic EN/SK data, audio-prefix training, honest accuracy (`run.sh` runs the full pipeline)
+- [examples/multiturn](examples/multiturn/RESULTS.md) — multi-turn text agent + `<think>` ablation + GRPO, measured
+- [examples/audio_multiturn](examples/audio_multiturn/RESULTS.md) — multi-turn spoken dialogues, measured (val-inflation caveat)
 
 Note: `.cargo/config.toml` sets `target-cpu=native` for maximum speed on the build machine; remove it for portable binaries.
 

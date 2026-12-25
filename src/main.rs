@@ -24,9 +24,11 @@
 // ============================================================================
 
 mod audio;
+mod audiomt;
 mod kernels;
 mod mel;
 mod model;
+mod multiturn;
 mod quant;
 mod rl;
 mod tokenizer;
@@ -1522,7 +1524,13 @@ fn main() {
     }
 
     match config.command.as_str() {
-        "audio-train" | "audio-eval" | "audio-infer" => {
+        "mt-train" | "mt-eval" | "mt-grpo" | "mt-infer" | "mt-sample" => {
+            multiturn::run(&std::env::args().collect::<Vec<_>>())
+        }
+        "amt-train" | "amt-eval" | "amt-infer" => {
+            audiomt::run(&std::env::args().collect::<Vec<_>>())
+        }
+        "audio-train" | "audio-eval" | "audio-infer" | "audio-grpo" => {
             audio::run(&std::env::args().collect::<Vec<_>>())
         }
         "train-tokenizer" | "train_tokenizer" | "bpe" => run_train_tokenizer(&config),
@@ -1547,7 +1555,10 @@ fn main() {
             println!("  rl                GRPO-lite RL fine-tune from SFT checkpoint (--reward=format|exact|contains|numeric|tool --rlGroup=8 --rlEpochs=2 --rlClip=0.2 --rlKl=0.01 --rlTemp=1.0 --rlEvalFile=heldout.txt)");
             println!("  audio-train       Train voice->tool-call model (--manifest=data/manifest.jsonl --steps=3000 --batch=16 --lr=0.003 --ckpt=audio_model.bin --proj=audio_proj.bin)");
             println!("  audio-eval        Evaluate audio model on val + held-out splits (--manifest=data/manifest.jsonl --ckpt=audio_model.bin --proj=audio_proj.bin)");
-            println!("  audio-infer       Spoken command wav -> CALL tool(args) (--wav=command.wav --ckpt=audio_model.bin --proj=audio_proj.bin)\n");
+            println!("  audio-infer       Spoken command wav -> CALL tool(args) (--wav=command.wav --ckpt=audio_model.bin --proj=audio_proj.bin)");
+            println!("  audio-grpo        GRPO (KL-anchored) on audio model (--steps=400 --kl=0.01 --ckpt=audio_model_sft.bin --proj=audio_proj_sft.bin)");
+            println!("  mt-train/eval/grpo/infer/sample  Multi-turn text agent with <think> traces (mt-train --think=true; mt-grpo --kl=0.02)");
+            println!("  amt-train/eval/infer  Multi-turn audio: spoken turns + text tool results, direct CALL (no think)\n");
             println!("Key Options:");
             println!("  Model:      --n_embd=16 --n_head=4 --n_kv_head=2 --n_layer=1 --blockSize=16");
             println!("  Dense default (1 expert, no router/aux; --dense=true forces it) | MoE opt-in: --n_experts=4 --top_k=2 --moeGate=softmax|sigmoid");

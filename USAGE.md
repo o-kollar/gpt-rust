@@ -30,7 +30,8 @@ gpt-rust/
 ├── HOWTO.md                         # Architecture, ablations & benchmarks
 ├── OPTIMIZATION-RL.md               # Optimization + GRPO notes, honest negatives
 ├── Cargo.toml / Cargo.lock          # Rust dependencies & release config
-├── examples/                        # tokenizer_ab, grpo_budget, audio_tools
+├── examples/                        # tokenizer_ab, grpo_budget, audio_tools,
+│                                    # multiturn, audio_multiturn
 │                                    # (each: data gen, run script, RESULTS.md)
 └── src/                             # Complete pure-Rust engine
     ├── kernels.rs                   # AVX-512/VNNI, AVX2+FMA & scalar kernels
@@ -39,7 +40,9 @@ gpt-rust/
     ├── quant.rs                     # Q8/Q4 quantized inference engine
     ├── rl.rs                        # GRPO reinforcement learning
     ├── mel.rs                       # Hand-written WAV/FFT/log-mel front-end
-    ├── audio.rs                     # Voice -> tool call (mel prefix embeddings)
+    ├── audio.rs                     # Voice -> tool call (mel prefix embeddings) + audio-grpo
+    ├── multiturn.rs                 # Multi-turn text agent, <think> traces, mt-grpo
+    ├── audiomt.rs                   # Multi-turn audio (spoken turns + tool results)
     └── main.rs                      # CLI entry point
 ```
 
@@ -352,6 +355,9 @@ All flags use **`--key=value`** syntax (with an `=` sign — do not use spaces).
 | `audio-train` | Train voice -> tool-call model (mel prefix embeddings; see Audio below) |
 | `audio-eval` | Evaluate audio model on val + held-out splits of a manifest |
 | `audio-infer` | One wav file -> predicted `CALL tool(args)` |
+| `audio-grpo` | KL-anchored GRPO on audio model (`--kl=0.01` default; measured flat vs SFT) |
+| `mt-train`/`mt-eval`/`mt-grpo`/`mt-infer`/`mt-sample` | Multi-turn text agent with `<think>` traces (see below) |
+| `amt-train`/`amt-eval`/`amt-infer` | Multi-turn audio: spoken turns + text tool results |
 
 ### Audio commands (voice -> tool call)
 
@@ -378,6 +384,40 @@ Defaults: `--manifest=data/manifest.jsonl`, `--ckpt=audio_model.bin`,
 Model shape is fixed in `src/audio.rs` (embd128, 4 layers, byte vocab 260).
 Full example with synthetic EN/SK data generation and measured accuracy:
 [examples/audio_tools](examples/audio_tools/RESULTS.md).
+`audio-train --think=true` exists for ablation only — measured -10.5 val
+exact vs direct CALL; keep it off. `audio-grpo` (KL to frozen SFT,
+`--kl=0.01`) measured flat; unanchored GRPO is harmful on prefix models.
+
+### Multi-turn commands
+
+Text agent (`mt-*`): synthetic EN/SK dialogues generated fresh each step;
+history + tool results -> `<think>` trace -> `CALL`/`ASK`/`ANSWER`.
+
+```bash
+$BIN mt-sample --seed=1
+$BIN mt-train --steps=3000 --batch=8 --think=true --ckpt=mt_model_sft.bin
+$BIN mt-eval --ckpt=mt_model_sft.bin --think=true
+$BIN mt-grpo --steps=250 --prompts=6 --group=8 --kl=0.02 --ckpt=mt_model_sft.bin --out-ckpt=mt_model_grpo.bin
+$BIN mt-infer --ckpt=mt_model_sft.bin --history='flights to Rome on Friday under 300|CALL search_flights(to=rome,date=friday,max_price=300)|flights F111=240 F222=180 F333=290|book the cheapest one'
+```
+
+Think vs no-think: val 86.0/70.9% turn exact, held-out 42.9/30.7%.
+GRPO flat. Limits: synthetic, gold-history eval, numeric comparison weak.
+[examples/multiturn](examples/multiturn/RESULTS.md).
+
+Audio dialogues (`amt-*`): spoken turns (mel prefixes) interleaved with
+text tool results, direct action per turn, no think trace.
+
+```bash
+python3 examples/audio_tools/gen_mt.py  # piper-tts; needs audio_tools data first
+$BIN amt-train --steps=9000 --batch=8 --lr=0.003 --ckpt=amt_model.bin --proj=amt_proj.bin
+$BIN amt-eval --ckpt=amt_model.bin --proj=amt_proj.bin
+$BIN amt-infer --ckpt=amt_model.bin --proj=amt_proj.bin --wavs=turn1.wav,turn2.wav --results='limit groceries set=50 eur'
+```
+
+Val 75.4% turn / 60.0% dialogue is inflated (cached follow-up clips);
+held-out 24.6% / 6.3% is the honest number.
+[examples/audio_multiturn](examples/audio_multiturn/RESULTS.md).
 
 ### Model Architecture
 | Flag | Default | Description |
@@ -504,7 +544,7 @@ Measured numbers and 1M-context limits: see OPTIMIZATION-RL.md.
 ## 9. Choosing the Right Flags & Common Gotchas
 
 - **Always use `--key=value`:** `--temp 0.8` is ignored; write `--temp=0.8`.
-- **Check your subcommand spelling:** an unrecognized subcommand prints help (and defaults to `train` if the training file exists). Spell `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `rl`, `bench-ctx`, or `audio-train`/`audio-eval`/`audio-infer` accurately.
+- **Check your subcommand spelling:** an unrecognized subcommand prints help (and defaults to `train` if the training file exists). Spell `train-tokenizer`, `train`, `eval`, `quantize`, `inference`, `rl`, `bench-ctx`, `audio-*`, `mt-*`, or `amt-*` accurately.
 - **`--top_k` vs `--sampleTopK`:** `--top_k` is the number of active MoE experts per token. Use `--sampleTopK` for generation sampling.
 - **Avoid `--attnGate=full` unless experimenting:** `--attnGate=head` matched its quality (`3.2000` vs `3.2011`) with fewer parameters and faster decoding.
 - **Removed features:** U-Net skip, value/x0 residuals and sliding-window attention were removed after ablation; their flags no longer exist. Legacy checkpoints (≤ `4.2-gpt`) no longer load; new saves are `5.0-gpt` / `5.0-gpt-q8|q4`.
